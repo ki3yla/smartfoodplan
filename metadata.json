@@ -1,0 +1,6 @@
+{
+  "name": "Smart FoodPlan",
+  "description": "Production planning, raw ingredient inventory, grocery receipt OCR, and cost optimization platform for small food businesses.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
