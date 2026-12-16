@@ -9,3 +9,6 @@ coverage/
 *.db
 *.db-wal
 *.db-shm
+.gmp_cache/
+dev-dist/
+backups/

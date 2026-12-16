@@ -8,10 +8,12 @@ import type {
   ReceiptRecord,
   Recipe,
   RecipeItem,
+  SavedLocation,
   StockMovement,
   UserProfile,
 } from '../src/types.ts';
 import { evaluateProductionPlan } from './feasibility.ts';
+import { KEK_BATIK_CATALOG } from '../src/lib/kekBatikCatalog.ts';
 
 const DB_PATH = process.env.DB_PATH || path.join(process.cwd(), 'smart_foodplan.db');
 
@@ -170,9 +172,134 @@ export function initDatabase(): void {
       created_at TEXT NOT NULL,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
+
+    CREATE TABLE IF NOT EXISTS saved_locations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      label TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'supplier',
+      place_id TEXT NOT NULL,
+      place_name TEXT NOT NULL,
+      formatted_address TEXT NOT NULL DEFAULT '',
+      lat REAL NOT NULL,
+      lng REAL NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL
+    );
   `);
 
+  runHybridPhase1Migrations();
   ensureSampleWorkspace();
+  syncAllKekBatikWorkspaces();
+}
+
+const HYBRID_PHASE1_MIGRATION_ID = 'hybrid_phase1_v1';
+
+function getExistingColumns(tableName: string): Set<string> {
+  const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+  return new Set(rows.map((r) => r.name));
+}
+
+function ensureColumn(tableName: string, columnName: string, definitionSql: string): boolean {
+  const cols = getExistingColumns(tableName);
+  if (cols.has(columnName)) return false;
+  db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definitionSql}`);
+  return true;
+}
+
+export function runHybridPhase1Migrations(options?: { onBeforeCommit?: () => void }): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL
+    );
+  `);
+
+  const alreadyApplied = db
+    .prepare('SELECT 1 FROM schema_migrations WHERE id = ?')
+    .get(HYBRID_PHASE1_MIGRATION_ID);
+
+  if (alreadyApplied) {
+    return;
+  }
+
+  const applyPhase1Tx = db.transaction(() => {
+    // 1. users: optional global kitchen capacity in hours (never assumes a fixed unit cap)
+    ensureColumn('users', 'daily_capacity_hours', 'REAL DEFAULT NULL');
+
+    // 2. recipes: recipe-specific capacity, prep time, editable shelf-life estimates (NULL by default), and fixed batch overhead
+    ensureColumn('recipes', 'max_daily_capacity', 'INTEGER DEFAULT NULL');
+    ensureColumn('recipes', 'prep_hours_per_unit', 'REAL DEFAULT NULL');
+    ensureColumn('recipes', 'shelf_life_days', 'INTEGER DEFAULT NULL');
+    ensureColumn('recipes', 'shelf_life_is_estimate', 'INTEGER NOT NULL DEFAULT 1');
+    ensureColumn('recipes', 'shelf_life_note', "TEXT NOT NULL DEFAULT ''");
+    ensureColumn('recipes', 'fixed_batch_overhead', 'REAL NOT NULL DEFAULT 0');
+
+    // 3. production_logs: explicit sales vs carryover vs samples/unclassified units (sold_qty stays NULL when unrecorded)
+    ensureColumn('production_logs', 'sold_qty', 'INTEGER DEFAULT NULL');
+    ensureColumn('production_logs', 'carryover_qty', 'INTEGER DEFAULT NULL');
+    ensureColumn('production_logs', 'sample_consumption_qty', 'INTEGER DEFAULT NULL');
+    ensureColumn('production_logs', 'other_unclassified_qty', 'INTEGER DEFAULT NULL');
+    ensureColumn('production_logs', 'cost_is_estimated', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn('production_logs', 'record_source', "TEXT NOT NULL DEFAULT 'user'");
+
+    // 4. production_plans: demand provenance, planning horizon, incomplete cost flag, and active constraint snapshot
+    ensureColumn('production_plans', 'planning_horizon_days', 'INTEGER NOT NULL DEFAULT 1');
+    ensureColumn('production_plans', 'demand_source', "TEXT NOT NULL DEFAULT 'manual'");
+    ensureColumn('production_plans', 'wma_baseline_qty', 'REAL DEFAULT NULL');
+    ensureColumn('production_plans', 'estimated_fixed_overhead', 'REAL NOT NULL DEFAULT 0');
+    ensureColumn('production_plans', 'has_incomplete_cost', 'INTEGER NOT NULL DEFAULT 0');
+    ensureColumn('production_plans', 'constraint_summary_json', "TEXT NOT NULL DEFAULT '{}'");
+    ensureColumn('production_plans', 'record_source', "TEXT NOT NULL DEFAULT 'user'");
+
+    // 5. Verified one-time provenance tagging for pre-existing seeded demo records only.
+    //    Executed unconditionally inside this guarded migration transaction (independent of ensureColumn() booleans)
+    //    while preserving strict seed-matching criteria so user-created records on demo accounts stay 'user'.
+    db.prepare(
+      `UPDATE production_logs
+       SET record_source = 'seed_demo'
+       WHERE user_id IN (SELECT id FROM users WHERE is_demo = 1)
+         AND sold_qty IS NULL
+         AND notes = 'Recorded actual batch output and sales.'`
+    ).run();
+
+    const knownSeedRationales = [
+      'Weekday cafe consignment & walk-in orders.',
+      'Mid-week pre-order batch for office tea break.',
+      'Weekend bazaar surge predicted (+20% Saturday traffic).',
+      'Steady daily retail + GrabFood demand; recommended 30 units keeps stock healthy.',
+      'Weekend dessert pre-orders rising, but dark chocolate compound stock limits max output.',
+      'Corporate gift inquiry for 40 boxes; exceeds tight RM 320 batch budget.',
+    ];
+    const placeholders = knownSeedRationales.map(() => '?').join(', ');
+    db.prepare(
+      `UPDATE production_plans
+       SET record_source = 'seed_demo'
+       WHERE user_id IN (SELECT id FROM users WHERE is_demo = 1)
+         AND (
+           ai_rationale IN (${placeholders})
+           OR feasibility_reasons_json LIKE '%Completed historical production batch.%'
+         )`
+    ).run(...knownSeedRationales);
+
+    if (options?.onBeforeCommit) {
+      options.onBeforeCommit();
+    }
+
+    // 6. Record migration state ONLY after all schema changes and provenance updates succeed
+    db.prepare(
+      `INSERT INTO schema_migrations (id, applied_at)
+       VALUES (?, ?)`
+    ).run(HYBRID_PHASE1_MIGRATION_ID, new Date().toISOString());
+  });
+
+  applyPhase1Tx();
 }
 
 function ensureSampleWorkspace(): void {
@@ -328,6 +455,46 @@ export function seedStarterCatalogForUser(userId: number, includeHistory = false
       supplier: 'Pasar Borong Selangor',
     },
     {
+      name: 'Serbuk Horlicks',
+      category: 'Dry Goods',
+      unit: 'g',
+      stockQty: 1200,
+      minStockQty: 400,
+      packSize: 400,
+      packPrice: 15.8,
+      supplier: 'Mydin Wholesale',
+    },
+    {
+      name: 'Cream Cheese',
+      category: 'Dairy & Fats',
+      unit: 'g',
+      stockQty: 1250,
+      minStockQty: 500,
+      packSize: 250,
+      packPrice: 11.5,
+      supplier: 'Bake With Yen',
+    },
+    {
+      name: 'Esen Vanila',
+      category: 'Baking & Flavouring',
+      unit: 'ml',
+      stockQty: 150,
+      minStockQty: 50,
+      packSize: 50,
+      packPrice: 4.5,
+      supplier: 'Bake With Yen',
+    },
+    {
+      name: 'Susu Cair',
+      category: 'Dairy & Fats',
+      unit: 'ml',
+      stockQty: 1170,
+      minStockQty: 390,
+      packSize: 390,
+      packPrice: 3.8,
+      supplier: 'Tey Seng Supermarket',
+    },
+    {
       name: 'Bekas Plastik 500ml + Sudu',
       category: 'Packaging',
       unit: 'pcs',
@@ -342,7 +509,7 @@ export function seedStarterCatalogForUser(userId: number, includeHistory = false
   const ingIds = new Map<string, { id: number; unit: string; costPerUnit: number }>();
 
   for (const item of starterIngredients) {
-    const costPerUnit = Number((item.packPrice / item.packSize).toFixed(4));
+    const costPerUnit = Number((item.packPrice / item.packSize).toFixed(6));
     const r = ingInsert.run(
       userId,
       item.name,
@@ -379,39 +546,15 @@ export function seedStarterCatalogForUser(userId: number, includeHistory = false
   `);
 
   const starterRecipes = [
-    {
-      name: 'Kek Batik Classic',
-      category: 'Signature Cake',
-      yieldUnit: 'bekas',
-      overheadPerUnit: 0.75,
-      defaultSellingPrice: 15.0,
-      prepNotes: '500ml square container, chilled 4 hours before sealing.',
-      items: [
-        { name: 'Biskut Marie', qty: 95 },
-        { name: 'Butter (Salted)', qty: 45 },
-        { name: 'Susu Pekat Manis', qty: 65 },
-        { name: 'Milo Chocolate Malt', qty: 40 },
-        { name: 'Serbuk Koko', qty: 12 },
-        { name: 'Bekas Plastik 500ml + Sudu', qty: 1 },
-      ],
-    },
-    {
-      name: 'Kek Batik Indulgence',
-      category: 'Premium Cake',
-      yieldUnit: 'bekas',
-      overheadPerUnit: 0.95,
-      defaultSellingPrice: 22.0,
-      prepNotes: 'Layered with dark chocolate ganache topping.',
-      items: [
-        { name: 'Biskut Marie', qty: 90 },
-        { name: 'Butter (Salted)', qty: 45 },
-        { name: 'Susu Pekat Manis', qty: 60 },
-        { name: 'Serbuk Koko', qty: 14 },
-        { name: 'Coklat Masakan (Dark Compound)', qty: 50 },
-        { name: 'Whipping Cream', qty: 40 },
-        { name: 'Bekas Plastik 500ml + Sudu', qty: 1 },
-      ],
-    },
+    ...KEK_BATIK_CATALOG.map((variant) => ({
+      name: variant.name,
+      category: variant.category,
+      yieldUnit: variant.yieldUnit,
+      overheadPerUnit: variant.tiers[0].overheadPerUnit,
+      defaultSellingPrice: variant.tiers[0].suggestedPrice,
+      prepNotes: `${variant.description} ${variant.optionalNotes}`,
+      items: variant.baseItems.map((it) => ({ name: it.ingredientName, qty: it.qtyPerUnit })),
+    })),
     {
       name: 'Brownies Kedut Premium',
       category: 'Baked Pastry',
@@ -490,15 +633,15 @@ export function seedStarterCatalogForUser(userId: number, includeHistory = false
       user_id, recipe_id, food_name, target_qty, recommended_qty, planned_date,
       budget_limit, selling_price_per_unit, estimated_ingredient_cost, estimated_overhead_cost,
       estimated_total_cost, cost_per_unit, predicted_demand, ai_rationale,
-      feasibility_status, feasibility_reasons_json, ingredients_snapshot_json, status, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      feasibility_status, feasibility_reasons_json, ingredients_snapshot_json, status, record_source, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'seed_demo', ?)
   `);
 
   const logInsert = db.prepare(`
     INSERT INTO production_logs (
       user_id, plan_id, food_name, planned_qty, actual_qty, wastage_qty,
-      actual_cost, actual_revenue, notes, logged_date, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      actual_cost, actual_revenue, notes, logged_date, record_source, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'seed_demo', ?)
   `);
 
   const movInsert = db.prepare(`
@@ -587,7 +730,7 @@ export function seedStarterCatalogForUser(userId: number, includeHistory = false
   // Active upcoming plans demonstrating Feasibility states
   const upcomingPlans = [
     {
-      recipeIdx: 0, // Kek Batik Classic - 28 bekas -> Feasible
+      recipeIdx: 0, // Kek Batik Biasa / Klasik - 28 bekas -> Feasible
       qty: 28,
       recommendedQty: 30,
       predictedDemand: 30,
@@ -596,7 +739,7 @@ export function seedStarterCatalogForUser(userId: number, includeHistory = false
       rationale: 'Steady daily retail + GrabFood demand; recommended 30 units keeps stock healthy.',
     },
     {
-      recipeIdx: 1, // Kek Batik Indulgence - 35 bekas -> Insufficient Stock (needs 1750g Coklat Masakan, only 950g)
+      recipeIdx: 1, // Kek Batik Ganache - 35 bekas -> Insufficient Stock (needs 1750g Coklat Masakan, only 950g)
       qty: 35,
       recommendedQty: 18,
       predictedDemand: 24,
@@ -605,7 +748,7 @@ export function seedStarterCatalogForUser(userId: number, includeHistory = false
       rationale: 'Weekend dessert pre-orders rising, but dark chocolate compound stock limits max output.',
     },
     {
-      recipeIdx: 2, // Brownies Kedut - 40 boxes -> Over Budget if budget is 320
+      recipeIdx: 4, // Brownies Kedut Premium - 40 boxes -> Over Budget if budget is 320
       qty: 40,
       recommendedQty: 32,
       predictedDemand: 34,
@@ -699,6 +842,291 @@ export function seedStarterCatalogForUser(userId: number, includeHistory = false
   }
 }
 
+const KEK_BATIK_DEFAULT_INGREDIENTS = [
+  {
+    name: 'Biskut Marie',
+    category: 'Dry Goods',
+    unit: 'g',
+    stockQty: 3600,
+    minStockQty: 1200,
+    packSize: 300,
+    packPrice: 3.9,
+    supplier: 'Tey Seng Supermarket',
+  },
+  {
+    name: 'Butter (Salted)',
+    category: 'Dairy & Fats',
+    unit: 'g',
+    stockQty: 2250,
+    minStockQty: 1000,
+    packSize: 250,
+    packPrice: 14.5,
+    supplier: 'Bake With Yen',
+  },
+  {
+    name: 'Susu Pekat Manis',
+    category: 'Dairy & Fats',
+    unit: 'g',
+    stockQty: 3120,
+    minStockQty: 1560,
+    packSize: 500,
+    packPrice: 3.9,
+    supplier: 'Tey Seng Supermarket',
+  },
+  {
+    name: 'Milo Chocolate Malt',
+    category: 'Chocolate & Cocoa',
+    unit: 'g',
+    stockQty: 1800,
+    minStockQty: 800,
+    packSize: 1000,
+    packPrice: 21.5,
+    supplier: 'Mydin Wholesale',
+  },
+  {
+    name: 'Serbuk Koko',
+    category: 'Chocolate & Cocoa',
+    unit: 'g',
+    stockQty: 750,
+    minStockQty: 500,
+    packSize: 500,
+    packPrice: 18.9,
+    supplier: 'Bake With Yen',
+  },
+  {
+    name: 'Coklat Masakan (Dark Compound)',
+    category: 'Chocolate & Cocoa',
+    unit: 'g',
+    stockQty: 950,
+    minStockQty: 1000,
+    packSize: 1000,
+    packPrice: 24.0,
+    supplier: 'Bake With Yen',
+  },
+  {
+    name: 'Whipping Cream',
+    category: 'Dairy & Fats',
+    unit: 'ml',
+    stockQty: 1500,
+    minStockQty: 1000,
+    packSize: 1000,
+    packPrice: 19.8,
+    supplier: 'Bake With Yen',
+  },
+  {
+    name: 'Serbuk Horlicks',
+    category: 'Dry Goods',
+    unit: 'g',
+    stockQty: 1200,
+    minStockQty: 400,
+    packSize: 400,
+    packPrice: 15.8,
+    supplier: 'Mydin Wholesale',
+  },
+  {
+    name: 'Cream Cheese',
+    category: 'Dairy & Fats',
+    unit: 'g',
+    stockQty: 1250,
+    minStockQty: 500,
+    packSize: 250,
+    packPrice: 11.5,
+    supplier: 'Bake With Yen',
+  },
+  {
+    name: 'Esen Vanila',
+    category: 'Baking & Flavouring',
+    unit: 'ml',
+    stockQty: 150,
+    minStockQty: 50,
+    packSize: 50,
+    packPrice: 4.5,
+    supplier: 'Bake With Yen',
+  },
+  {
+    name: 'Susu Cair',
+    category: 'Dairy & Fats',
+    unit: 'ml',
+    stockQty: 1170,
+    minStockQty: 390,
+    packSize: 390,
+    packPrice: 3.8,
+    supplier: 'Tey Seng Supermarket',
+  },
+  {
+    name: 'Telur Gred A',
+    category: 'Fresh Produce',
+    unit: 'pcs',
+    stockQty: 42,
+    minStockQty: 30,
+    packSize: 30,
+    packPrice: 15.6,
+    supplier: 'Pasar Borong Selangor',
+  },
+  {
+    name: 'Gula Kastor',
+    category: 'Dry Goods',
+    unit: 'g',
+    stockQty: 2500,
+    minStockQty: 1000,
+    packSize: 1000,
+    packPrice: 4.8,
+    supplier: 'Mydin Wholesale',
+  },
+  {
+    name: 'Tepung Gandum',
+    category: 'Dry Goods',
+    unit: 'g',
+    stockQty: 4000,
+    minStockQty: 1500,
+    packSize: 1000,
+    packPrice: 3.4,
+    supplier: 'Mydin Wholesale',
+  },
+  {
+    name: 'Bekas Plastik 500ml + Sudu',
+    category: 'Packaging',
+    unit: 'pcs',
+    stockQty: 160,
+    minStockQty: 50,
+    packSize: 50,
+    packPrice: 18.5,
+    supplier: 'SK Packaging PJ',
+  },
+];
+
+export function syncKekBatikCatalogForUser(userId: number): {
+  addedIngredients: number;
+  syncedRecipes: number;
+} {
+  const now = new Date().toISOString();
+  const existingIngs = getIngredientsByUser(userId);
+  const ingMap = new Map<string, Ingredient>();
+  for (const ing of existingIngs) {
+    ingMap.set(ing.name.trim().toLowerCase(), ing);
+  }
+
+  const ingInsert = db.prepare(`
+    INSERT INTO ingredients (user_id, name, category, unit, stock_qty, min_stock_qty, cost_per_unit, pack_size, pack_price, supplier, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  let addedIngredients = 0;
+  for (const def of KEK_BATIK_DEFAULT_INGREDIENTS) {
+    const key = def.name.trim().toLowerCase();
+    if (!ingMap.has(key)) {
+      const cpu = Number((def.packPrice / def.packSize).toFixed(6));
+      const r = ingInsert.run(
+        userId,
+        def.name,
+        def.category,
+        def.unit,
+        def.stockQty,
+        def.minStockQty,
+        cpu,
+        def.packSize,
+        def.packPrice,
+        def.supplier,
+        now
+      );
+      ingMap.set(key, {
+        id: Number(r.lastInsertRowid),
+        userId,
+        name: def.name,
+        category: def.category,
+        unit: def.unit,
+        stockQty: def.stockQty,
+        minStockQty: def.minStockQty,
+        costPerUnit: cpu,
+        packSize: def.packSize,
+        packPrice: def.packPrice,
+        supplier: def.supplier,
+        updatedAt: now,
+      });
+      addedIngredients++;
+    }
+  }
+
+  const existingRecipes = getRecipesByUser(userId);
+  const recipeInsert = db.prepare(`
+    INSERT INTO recipes (user_id, name, category, yield_unit, overhead_per_unit, default_selling_price, prep_notes, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const itemDelete = db.prepare(`DELETE FROM recipe_items WHERE recipe_id = ?`);
+  const itemInsert = db.prepare(`
+    INSERT INTO recipe_items (recipe_id, ingredient_id, ingredient_name, qty_per_unit, unit)
+    VALUES (?, ?, ?, ?, ?)
+  `);
+
+  let syncedRecipes = 0;
+
+  for (const variant of KEK_BATIK_CATALOG) {
+    const match = existingRecipes.find(
+      (r) =>
+        r.name.toLowerCase() === variant.name.toLowerCase() ||
+        variant.aliases.some((alias) => alias.toLowerCase() === r.name.toLowerCase())
+    );
+
+    if (!match) {
+      const r = recipeInsert.run(
+        userId,
+        variant.name,
+        variant.category,
+        variant.yieldUnit,
+        variant.tiers[0].overheadPerUnit,
+        variant.tiers[0].suggestedPrice,
+        `${variant.description} ${variant.optionalNotes}`,
+        now
+      );
+      const recipeId = Number(r.lastInsertRowid);
+      for (const bi of variant.baseItems) {
+        const ing = ingMap.get(bi.ingredientName.toLowerCase());
+        if (ing) {
+          itemInsert.run(recipeId, ing.id, ing.name, bi.qtyPerUnit, ing.unit);
+        }
+      }
+      syncedRecipes++;
+    } else if (
+      match.name === 'Kek Batik Classic' ||
+      (variant.id === 'kek-batik-indulgence' &&
+        !match.items.some((it) => it.ingredientName.toLowerCase() === 'cream cheese'))
+    ) {
+      // Upgrade legacy seed naming/layers without removing historical plan links
+      db.prepare(
+        `UPDATE recipes
+         SET name = ?, category = ?, yield_unit = ?, overhead_per_unit = ?, default_selling_price = ?, prep_notes = ?
+         WHERE id = ? AND user_id = ?`
+      ).run(
+        variant.name,
+        variant.category,
+        variant.yieldUnit,
+        variant.tiers[0].overheadPerUnit,
+        variant.tiers[0].suggestedPrice,
+        `${variant.description} ${variant.optionalNotes}`,
+        match.id,
+        userId
+      );
+      itemDelete.run(match.id);
+      for (const bi of variant.baseItems) {
+        const ing = ingMap.get(bi.ingredientName.toLowerCase());
+        if (ing) {
+          itemInsert.run(match.id, ing.id, ing.name, bi.qtyPerUnit, ing.unit);
+        }
+      }
+      syncedRecipes++;
+    }
+  }
+
+  return { addedIngredients, syncedRecipes };
+}
+
+function syncAllKekBatikWorkspaces(): void {
+  const users = db.prepare('SELECT id FROM users').all() as Array<{ id: number }>;
+  for (const u of users) {
+    syncKekBatikCatalogForUser(u.id);
+  }
+}
+
 // Query mappers
 export function mapUserRow(row: any): UserProfile {
   return {
@@ -709,6 +1137,7 @@ export function mapUserRow(row: any): UserProfile {
     businessType: row.business_type,
     currency: row.currency,
     defaultBudget: row.default_budget,
+    dailyCapacityHours: row.daily_capacity_hours ?? null,
     isDemo: Boolean(row.is_demo),
     createdAt: row.created_at,
   };
@@ -778,6 +1207,12 @@ export function getRecipesByUser(userId: number): Recipe[] {
       overheadPerUnit: r.overhead_per_unit,
       defaultSellingPrice: r.default_selling_price,
       prepNotes: r.prep_notes,
+      maxDailyCapacity: r.max_daily_capacity ?? null,
+      prepHoursPerUnit: r.prep_hours_per_unit ?? null,
+      shelfLifeDays: r.shelf_life_days ?? null,
+      shelfLifeIsEstimate: r.shelf_life_is_estimate !== undefined ? Boolean(r.shelf_life_is_estimate) : true,
+      shelfLifeNote: r.shelf_life_note ?? '',
+      fixedBatchOverhead: Number(r.fixed_batch_overhead ?? 0),
       items,
       createdAt: r.created_at,
     };
@@ -812,6 +1247,13 @@ export function mapPlanRow(r: any): ProductionPlan {
     feasibilityReasons: JSON.parse(r.feasibility_reasons_json || '[]'),
     ingredientsSnapshot: JSON.parse(r.ingredients_snapshot_json || '[]'),
     status: r.status,
+    planningHorizonDays: r.planning_horizon_days ?? 1,
+    demandSource: r.demand_source ?? 'manual',
+    wmaBaselineQty: r.wma_baseline_qty ?? null,
+    estimatedFixedOverhead: Number(r.estimated_fixed_overhead ?? 0),
+    hasIncompleteCost: Boolean(r.has_incomplete_cost),
+    constraintSummary: JSON.parse(r.constraint_summary_json || '{}'),
+    recordSource: r.record_source ?? 'user',
     createdAt: r.created_at,
   };
 }
@@ -830,6 +1272,12 @@ export function getLogsByUser(userId: number): ProductionLog[] {
     wastageQty: r.wastage_qty,
     actualCost: r.actual_cost,
     actualRevenue: r.actual_revenue,
+    soldQty: r.sold_qty ?? null,
+    carryoverQty: r.carryover_qty ?? null,
+    sampleConsumptionQty: r.sample_consumption_qty ?? null,
+    otherUnclassifiedQty: r.other_unclassified_qty ?? null,
+    costIsEstimated: Boolean(r.cost_is_estimated),
+    recordSource: r.record_source ?? 'user',
     notes: r.notes,
     loggedDate: r.logged_date,
     createdAt: r.created_at,
@@ -864,5 +1312,28 @@ export function getBudgetsByUser(userId: number): BudgetSetting[] {
     amountLimit: r.amount_limit,
     active: Boolean(r.active),
     createdAt: r.created_at,
+  }));
+}
+
+export function getSavedLocationsByUser(userId: number): SavedLocation[] {
+  const rows = db
+    .prepare(
+      `SELECT * FROM saved_locations
+       WHERE user_id = ?
+       ORDER BY CASE WHEN role = 'kitchen' THEN 0 ELSE 1 END, updated_at DESC, id DESC`
+    )
+    .all(userId) as any[];
+  return rows.map((r) => ({
+    id: r.id,
+    userId: r.user_id,
+    label: r.label,
+    role: r.role,
+    placeId: r.place_id,
+    placeName: r.place_name,
+    formattedAddress: r.formatted_address,
+    lat: Number(r.lat),
+    lng: Number(r.lng),
+    notes: r.notes,
+    updatedAt: r.updated_at,
   }));
 }

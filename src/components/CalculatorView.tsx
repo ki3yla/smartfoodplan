@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Calculator, Plus, Save, Trash2 } from 'lucide-react';
-import { apiRequest, formatMoney, formatQty } from '../lib/api';
+import { apiRequest, formatMoney, formatQty, formatUnitCost } from '../lib/api';
+import { matchKekBatikVariant, type KekBatikSizeTier } from '../lib/kekBatikCatalog';
 import type {
   FeasibilityStatus,
   Ingredient,
@@ -43,7 +44,9 @@ export function CalculatorView({
   const [selectedRecipeId, setSelectedRecipeId] = useState<string>(
     recipes[0] ? String(recipes[0].id) : 'custom'
   );
-  const [foodName, setFoodName] = useState<string>(recipes[0]?.name || 'Kek Batik Classic');
+  const [foodName, setFoodName] = useState<string>(
+    recipes[0]?.name || 'Kek Batik Biasa / Klasik'
+  );
   const [targetQty, setTargetQty] = useState<number>(50);
   const [overheadPerUnit, setOverheadPerUnit] = useState<number>(
     recipes[0]?.overheadPerUnit ?? 0.75
@@ -55,17 +58,29 @@ export function CalculatorView({
   const [customItems, setCustomItems] = useState<RecipeItem[]>(
     recipes[0]?.items || []
   );
+  const initialVariant = matchKekBatikVariant(recipes[0]?.name || '');
+  const [selectedTierId, setSelectedTierId] = useState<string>(
+    initialVariant?.tiers[0]?.id || ''
+  );
 
   const [evaluation, setEvaluation] = useState<CalcResult | null>(null);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState('');
   const [error, setError] = useState('');
 
+  const selectedRecipe = recipes.find((r) => String(r.id) === selectedRecipeId);
+  const activeKekBatikVariant =
+    selectedRecipeId !== 'custom' && selectedRecipe
+      ? matchKekBatikVariant(selectedRecipe.name)
+      : undefined;
+  const activeTier = activeKekBatikVariant?.tiers.find((t) => t.id === selectedTierId);
+
   const handleSelectRecipe = (id: string) => {
     setSelectedRecipeId(id);
     setSavedNotice('');
     if (id === 'custom') {
       setFoodName('Custom Batch');
+      setSelectedTierId('');
       return;
     }
     const rec = recipes.find((r) => String(r.id) === id);
@@ -74,7 +89,30 @@ export function CalculatorView({
       setOverheadPerUnit(rec.overheadPerUnit);
       setSellingPrice(rec.defaultSellingPrice);
       setCustomItems(rec.items);
+      const variant = matchKekBatikVariant(rec.name);
+      setSelectedTierId(variant?.tiers[0]?.id || '');
     }
+  };
+
+  const handleSelectSizeTier = (tier: KekBatikSizeTier) => {
+    if (!selectedRecipe || !activeKekBatikVariant) return;
+    setSelectedTierId(tier.id);
+    setSavedNotice('');
+    setSellingPrice(tier.suggestedPrice);
+    setOverheadPerUnit(tier.overheadPerUnit);
+    setFoodName(
+      tier.scaleFactor === 1 ? selectedRecipe.name : `${selectedRecipe.name} (${tier.label})`
+    );
+    setCustomItems(
+      selectedRecipe.items.map((item) => ({
+        ...item,
+        qtyPerUnit: item.ingredientName.toLowerCase().includes('bekas')
+          ? 1
+          : item.unit === 'pcs'
+            ? Math.max(1, Math.round(item.qtyPerUnit * tier.scaleFactor))
+            : Number((item.qtyPerUnit * tier.scaleFactor).toFixed(1)),
+      }))
+    );
   };
 
   useEffect(() => {
@@ -222,6 +260,53 @@ export function CalculatorView({
               </div>
             )}
 
+            {activeKekBatikVariant && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-2.5">
+                <div>
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                    Saiz & Anggaran Harga Pasaran (Malaysia)
+                  </p>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    {activeKekBatikVariant.description}
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-1.5">
+                  {activeKekBatikVariant.tiers.map((tier) => {
+                    const isSelected = tier.id === selectedTierId;
+                    return (
+                      <button
+                        key={tier.id}
+                        type="button"
+                        onClick={() => handleSelectSizeTier(tier)}
+                        className={`flex items-center justify-between rounded-md border px-2.5 py-2 text-left text-xs transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'border-emerald-700 bg-emerald-50 text-emerald-950 font-semibold'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <span className="truncate pr-2">{tier.label}</span>
+                        <span className="font-mono text-[11px] tabular-nums shrink-0 text-slate-700">
+                          {currency} {tier.minPrice}–{tier.maxPrice} (cadangan {currency}{' '}
+                          {tier.suggestedPrice})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="border-t border-slate-200 pt-2 space-y-1 text-[11px] text-slate-600">
+                  {activeKekBatikVariant.layersSummary.map((layer) => (
+                    <p key={layer.layer}>
+                      <span className="font-semibold text-slate-800">{layer.layer}:</span>{' '}
+                      {layer.ingredientsText}
+                    </p>
+                  ))}
+                  <p className="text-slate-500">{activeKekBatikVariant.optionalNotes}</p>
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-3.5">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -247,6 +332,24 @@ export function CalculatorView({
                   onChange={(e) => setSellingPrice(Math.max(0, Number(e.target.value) || 0))}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm text-slate-900 tabular-nums"
                 />
+                {activeTier && (
+                  <p
+                    className={`mt-1 font-mono text-[11px] tabular-nums ${
+                      sellingPrice < activeTier.minPrice
+                        ? 'text-amber-700'
+                        : sellingPrice > activeTier.maxPrice
+                          ? 'text-slate-600'
+                          : 'text-emerald-700'
+                    }`}
+                  >
+                    Pasaran: {currency} {activeTier.minPrice}–{activeTier.maxPrice}
+                    {sellingPrice < activeTier.minPrice
+                      ? ' (di bawah julat)'
+                      : sellingPrice > activeTier.maxPrice
+                        ? ' (atas julat)'
+                        : ' (dalam julat)'}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -442,6 +545,7 @@ export function CalculatorView({
                         <th className="py-2.5 px-4 font-semibold">Ingredient</th>
                         <th className="py-2.5 px-4 font-semibold text-right">Per Unit</th>
                         <th className="py-2.5 px-4 font-semibold text-right">Total Needed</th>
+                        <th className="py-2.5 px-4 font-semibold text-right">Unit Price</th>
                         <th className="py-2.5 px-4 font-semibold text-right">In Stock</th>
                         <th className="py-2.5 px-4 font-semibold text-right">Cost ({currency})</th>
                         <th className="py-2.5 px-4 font-semibold text-right">Check</th>
@@ -458,6 +562,9 @@ export function CalculatorView({
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono font-semibold text-slate-900 tabular-nums">
                             {formatQty(item.requiredQty, item.unit)}
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono text-slate-500 tabular-nums">
+                            {formatUnitCost(item.unitCost, currency, item.unit)}
                           </td>
                           <td className="py-2.5 px-4 text-right font-mono text-slate-600 tabular-nums">
                             {formatQty(item.availableQty, item.unit)}

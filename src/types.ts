@@ -13,6 +13,7 @@ export interface UserProfile {
   businessType: string;
   currency: string;
   defaultBudget: number;
+  dailyCapacityHours?: number | null;
   isDemo?: boolean;
   createdAt: string;
 }
@@ -65,6 +66,12 @@ export interface Recipe {
   overheadPerUnit: number;
   defaultSellingPrice: number;
   prepNotes: string;
+  maxDailyCapacity?: number | null;
+  prepHoursPerUnit?: number | null;
+  shelfLifeDays?: number | null;
+  shelfLifeIsEstimate?: boolean;
+  shelfLifeNote?: string;
+  fixedBatchOverhead?: number;
   items: RecipeItem[];
   createdAt: string;
 }
@@ -104,6 +111,13 @@ export interface ProductionPlan {
   feasibilityReasons: string[];
   ingredientsSnapshot: PlanIngredientRequirement[];
   status: 'planned' | 'completed' | 'cancelled';
+  planningHorizonDays?: number;
+  demandSource?: 'wma' | 'manual_override' | 'cold_start' | 'manual';
+  wmaBaselineQty?: number | null;
+  estimatedFixedOverhead?: number;
+  hasIncompleteCost?: boolean;
+  constraintSummary?: Record<string, unknown>;
+  recordSource?: 'user' | 'seed_demo';
   createdAt: string;
 }
 
@@ -134,6 +148,12 @@ export interface ProductionLog {
   wastageQty: number;
   actualCost: number;
   actualRevenue: number;
+  soldQty?: number | null;
+  carryoverQty?: number | null;
+  sampleConsumptionQty?: number | null;
+  otherUnclassifiedQty?: number | null;
+  costIsEstimated?: boolean;
+  recordSource?: 'user' | 'seed_demo';
   notes: string;
   loggedDate: string;
   createdAt: string;
@@ -208,3 +228,107 @@ export interface DashboardSummary {
     unit: string;
   }>;
 }
+
+export type SavedLocationRole = 'kitchen' | 'supplier' | 'delivery' | 'bazaar';
+
+export interface SavedLocation {
+  id: number;
+  userId: number;
+  label: string;
+  role: SavedLocationRole;
+  placeId: string;
+  placeName: string;
+  formattedAddress: string;
+  lat: number;
+  lng: number;
+  notes: string;
+  updatedAt: string;
+}
+
+export interface CostFactorImpact {
+  id: string;
+  factor: string;
+  category: 'Material' | 'Operational' | 'Inventory' | 'Market';
+  elasticityPct: number;
+  impactWeightPct: number;
+  currentMetric: string;
+  riskLevel: 'Low' | 'Moderate' | 'High';
+  finding: string;
+}
+
+export interface SvmModelMetrics {
+  algorithm: string;
+  kernel: string;
+  trainingSamples: number;
+  supportVectorsCount: number;
+  cParam: number;
+  epsilon: number;
+  gamma: number;
+  r2Score: number;
+  mae: number;
+  rmse: number;
+  mapePct: number;
+  classificationAccuracyPct: number;
+}
+
+export interface SvmCurvePoint {
+  qty: number;
+  svmPredictedCost: number;
+  linearBaselineCost: number;
+  costPerUnit: number;
+  projectedProfit: number;
+  withinBudget: boolean;
+}
+
+export interface SvmPredictionResult {
+  foodName: string;
+  targetQty: number;
+  predictedTotalCost: number;
+  predictedUnitCost: number;
+  baselineTotalCost: number;
+  baselineUnitCost: number;
+  projectedRevenue: number;
+  projectedProfit: number;
+  predictedMarginPct: number;
+  svcDecisionScore: number;
+  svcClassification: 'Cost-Effective' | 'High-Cost / Constrained';
+  svcConfidencePct: number;
+  optimalLowCostQty: number;
+  optimalTotalCost: number;
+  optimalProfit: number;
+  recommendation: string;
+  curve: SvmCurvePoint[];
+}
+
+export interface EfficiencyMetrics {
+  predictionAccuracyPct: number;
+  avgCostVariancePct: number;
+  actualWastageRatePct: number;
+  baselineWastageRatePct: number;
+  wastageSavedUnits: number;
+  estimatedSavingsAmount: number;
+  budgetAdherencePct: number;
+  stockSafetyCoveragePct: number;
+  avgGrossMarginPct: number;
+  overallEfficiencyScorePct: number;
+  planComparisons: Array<{
+    id: number;
+    foodName: string;
+    date: string;
+    plannedQty: number;
+    actualQty: number;
+    estimatedCost: number;
+    actualCost: number;
+    svmCostErrorPct: number;
+    wastageQty: number;
+    profit: number;
+  }>;
+}
+
+export interface SvmOverviewResponse {
+  modelMetrics: SvmModelMetrics;
+  keyFactors: CostFactorImpact[];
+  defaultPrediction: SvmPredictionResult | null;
+  efficiency: EfficiencyMetrics;
+}
+

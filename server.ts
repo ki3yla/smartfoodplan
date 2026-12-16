@@ -20,11 +20,13 @@ import {
   getPlansByUser,
   getReceiptsByUser,
   getRecipesByUser,
+  getSavedLocationsByUser,
   getStockMovementsByUser,
   initDatabase,
   mapPlanRow,
   mapUserRow,
   seedStarterCatalogForUser,
+  syncKekBatikCatalogForUser,
 } from './server/db.ts';
 import { evaluateProductionPlan, generateAlternativePlans, round2 } from './server/feasibility.ts';
 import {
@@ -32,6 +34,7 @@ import {
   forecastDemandWithAI,
   scanReceiptWithAI,
 } from './server/gemini.ts';
+import { buildSvmResearchOverview, predictWithSvm } from './server/svm.ts';
 import type { DashboardSummary, RecipeItem, ScannedReceiptItem } from './src/types.ts';
 
 interface AuthedRequest extends Request {
@@ -505,6 +508,7 @@ app.post('/api/ingredients', requireAuth, (req: AuthedRequest, res: Response) =>
     packSize,
     packPrice,
     costPerUnit,
+    pricingMode,
     supplier,
   } = req.body ?? {};
 
@@ -515,11 +519,16 @@ app.post('/api/ingredients', requireAuth, (req: AuthedRequest, res: Response) =>
   }
 
   const pSize = Math.max(0.0001, Number(packSize) || 1);
-  const pPrice = Math.max(0, Number(packPrice) || 0);
-  const computedCpu =
-    costPerUnit !== undefined && Number(costPerUnit) > 0
-      ? Number(costPerUnit)
-      : Number((pPrice / pSize).toFixed(4));
+  let pPrice = Math.max(0, Number(packPrice) || 0);
+  let computedCpu = Number((pPrice / pSize).toFixed(6));
+
+  if (pricingMode === 'unit' && costPerUnit !== undefined && Number.isFinite(Number(costPerUnit))) {
+    computedCpu = Math.max(0, Number(Number(costPerUnit).toFixed(6)));
+    pPrice = round2(computedCpu * pSize);
+  } else if (pricingMode !== 'pack' && costPerUnit !== undefined && Number(costPerUnit) >= 0 && packPrice === undefined) {
+    computedCpu = Math.max(0, Number(Number(costPerUnit).toFixed(6)));
+    pPrice = round2(computedCpu * pSize);
+  }
   const qty = Math.max(0, Number(stockQty) || 0);
   const minQty = Math.max(0, Number(minStockQty) || 0);
   const now = new Date().toISOString();
@@ -582,15 +591,21 @@ app.put('/api/ingredients/:id', requireAuth, (req: AuthedRequest, res: Response)
     packSize,
     packPrice,
     costPerUnit,
+    pricingMode,
     supplier,
   } = req.body ?? {};
 
   const pSize = Math.max(0.0001, Number(packSize ?? existing.pack_size) || 1);
-  const pPrice = Math.max(0, Number(packPrice ?? existing.pack_price) || 0);
-  const computedCpu =
-    costPerUnit !== undefined && Number(costPerUnit) > 0
-      ? Number(costPerUnit)
-      : Number((pPrice / pSize).toFixed(4));
+  let pPrice = Math.max(0, Number(packPrice ?? existing.pack_price) || 0);
+  let computedCpu = Number((pPrice / pSize).toFixed(6));
+
+  if (pricingMode === 'unit' && costPerUnit !== undefined && Number.isFinite(Number(costPerUnit))) {
+    computedCpu = Math.max(0, Number(Number(costPerUnit).toFixed(6)));
+    pPrice = round2(computedCpu * pSize);
+  } else if (pricingMode !== 'pack' && costPerUnit !== undefined && Number.isFinite(Number(costPerUnit)) && packPrice === undefined) {
+    computedCpu = Math.max(0, Number(Number(costPerUnit).toFixed(6)));
+    pPrice = round2(computedCpu * pSize);
+  }
   const newQty = Math.max(0, Number(stockQty ?? existing.stock_qty) || 0);
   const now = new Date().toISOString();
 
@@ -643,7 +658,7 @@ app.post('/api/ingredients/:id/adjust', requireAuth, (req: AuthedRequest, res: R
     return;
   }
 
-  const { deltaQty, movementType, notes, reference } = req.body ?? {};
+  const { deltaQty, movementType, notes, reference, purchaseTotalCost, updatePrice } = req.body ?? {};
   const delta = Number(deltaQty);
   if (!Number.isFinite(delta) || delta === 0) {
     res.status(400).json({ error: 'Non-zero quantity change is required.' });
@@ -658,12 +673,36 @@ app.post('/api/ingredients/:id/adjust', requireAuth, (req: AuthedRequest, res: R
       ? 'purchase'
       : 'adjustment';
 
-  db.prepare('UPDATE ingredients SET stock_qty = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(
-    updatedQty,
-    now,
-    ingId,
-    req.userId
-  );
+  const hasPurchaseCost =
+    mType === 'purchase' &&
+    delta > 0 &&
+    purchaseTotalCost !== undefined &&
+    purchaseTotalCost !== '' &&
+    Number.isFinite(Number(purchaseTotalCost)) &&
+    Number(purchaseTotalCost) >= 0;
+
+  const effectiveTotalCost = hasPurchaseCost
+    ? round2(Number(purchaseTotalCost))
+    : round2(Math.abs(delta) * existing.cost_per_unit);
+
+  const effectiveUnitCost = hasPurchaseCost
+    ? Number((effectiveTotalCost / Math.abs(delta)).toFixed(6))
+    : existing.cost_per_unit;
+
+  if (hasPurchaseCost && updatePrice) {
+    db.prepare(
+      `UPDATE ingredients
+       SET stock_qty = ?, cost_per_unit = ?, pack_size = ?, pack_price = ?, updated_at = ?
+       WHERE id = ? AND user_id = ?`
+    ).run(updatedQty, effectiveUnitCost, Math.abs(delta), effectiveTotalCost, now, ingId, req.userId);
+  } else {
+    db.prepare('UPDATE ingredients SET stock_qty = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(
+      updatedQty,
+      now,
+      ingId,
+      req.userId
+    );
+  }
 
   db.prepare(
     `INSERT INTO stock_movements (user_id, ingredient_id, ingredient_name, change_qty, unit, movement_type, unit_cost, total_cost, reference, notes, created_at)
@@ -675,8 +714,8 @@ app.post('/api/ingredients/:id/adjust', requireAuth, (req: AuthedRequest, res: R
     delta,
     existing.unit,
     mType,
-    existing.cost_per_unit,
-    round2(Math.abs(delta) * existing.cost_per_unit),
+    effectiveUnitCost,
+    effectiveTotalCost,
     String(reference || 'MANUAL').trim(),
     String(notes || '').trim(),
     now
@@ -686,6 +725,46 @@ app.post('/api/ingredients/:id/adjust', requireAuth, (req: AuthedRequest, res: R
     ingredients: getIngredientsByUser(req.userId!),
     movements: getStockMovementsByUser(req.userId!),
   });
+});
+
+app.patch('/api/ingredients/prices', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userId = req.userId!;
+  const updates = req.body?.updates;
+  if (!Array.isArray(updates) || updates.length === 0) {
+    res.status(400).json({ error: 'At least one ingredient price update is required.' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const findStmt = db.prepare('SELECT * FROM ingredients WHERE id = ? AND user_id = ?');
+  const updateStmt = db.prepare(
+    `UPDATE ingredients
+     SET pack_size = ?, pack_price = ?, cost_per_unit = ?, updated_at = ?
+     WHERE id = ? AND user_id = ?`
+  );
+
+  const runBatch = db.transaction((rows: any[]) => {
+    for (const row of rows) {
+      const id = Number(row.id);
+      if (!Number.isFinite(id)) continue;
+      const existing = findStmt.get(id, userId) as any;
+      if (!existing) continue;
+
+      const pSize = Math.max(0.0001, Number(row.packSize ?? existing.pack_size) || 1);
+      let pPrice = Math.max(0, Number(row.packPrice ?? existing.pack_price) || 0);
+      let cpu = Number((pPrice / pSize).toFixed(6));
+
+      if (row.pricingMode === 'unit' && Number.isFinite(Number(row.costPerUnit))) {
+        cpu = Math.max(0, Number(Number(row.costPerUnit).toFixed(6)));
+        pPrice = round2(cpu * pSize);
+      }
+
+      updateStmt.run(pSize, pPrice, cpu, now, id, userId);
+    }
+  });
+
+  runBatch(updates);
+  res.json({ ingredients: getIngredientsByUser(userId) });
 });
 
 app.delete('/api/ingredients/:id', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -752,6 +831,15 @@ app.delete('/api/recipes/:id', requireAuth, (req: AuthedRequest, res: Response) 
   const recipeId = Number(req.params.id);
   db.prepare('DELETE FROM recipes WHERE id = ? AND user_id = ?').run(recipeId, req.userId);
   res.json({ recipes: getRecipesByUser(req.userId!) });
+});
+
+app.post('/api/recipes/sync-kek-batik', requireAuth, (req: AuthedRequest, res: Response) => {
+  const result = syncKekBatikCatalogForUser(req.userId!);
+  res.json({
+    ...result,
+    recipes: getRecipesByUser(req.userId!),
+    ingredients: getIngredientsByUser(req.userId!),
+  });
 });
 
 // ---------------- AI DEMAND FORECAST & PRODUCTION PLANS ----------------
@@ -1274,7 +1362,7 @@ app.post('/api/receipts/confirm', requireAuth, (req: AuthedRequest, res: Respons
     if (!item.addToInventory || !(Number(item.quantity) > 0)) continue;
     const qty = Number(item.quantity);
     const lineTotal = Math.max(0, Number(item.lineTotal) || 0);
-    const unitCost = qty > 0 ? Number((lineTotal / qty).toFixed(4)) : 0;
+    const unitCost = qty > 0 ? Number((lineTotal / qty).toFixed(6)) : 0;
 
     if (item.matchedIngredientId) {
       const existing = db
@@ -1445,10 +1533,156 @@ app.post('/api/analytics/cost-insights', requireAuth, async (req: AuthedRequest,
   }
 });
 
+// ---------------- SVM COST PREDICTION & EFFICIENCY ----------------
+
+app.get('/api/svm/overview', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userId = req.userId!;
+  const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as any;
+  const overview = buildSvmResearchOverview({
+    recipes: getRecipesByUser(userId),
+    ingredients: getIngredientsByUser(userId),
+    plans: getPlansByUser(userId),
+    logs: getLogsByUser(userId),
+    budgets: getBudgetsByUser(userId),
+    defaultBudget: Number(userRow?.default_budget) || 550,
+  });
+  res.json(overview);
+});
+
+app.post('/api/svm/predict', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userId = req.userId!;
+  const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as any;
+  const {
+    recipeId,
+    foodName,
+    targetQty,
+    overheadPerUnit,
+    sellingPricePerUnit,
+    budgetLimit,
+    plannedDate,
+    expectedWastagePct,
+  } = req.body ?? {};
+
+  const recipes = getRecipesByUser(userId);
+  const ingredients = getIngredientsByUser(userId);
+  const plans = getPlansByUser(userId);
+  const logs = getLogsByUser(userId);
+
+  const matchedRecipe =
+    recipes.find((r) => r.id === Number(recipeId)) ||
+    recipes.find((r) => r.name.toLowerCase() === String(foodName || '').trim().toLowerCase()) ||
+    null;
+
+  const finalFoodName = String(foodName || matchedRecipe?.name || 'Custom Batch').trim();
+  const defaultBudget = Number(userRow?.default_budget) || 550;
+
+  const result = predictWithSvm({
+    recipe: matchedRecipe,
+    foodName: finalFoodName,
+    targetQty: Math.max(1, Number(targetQty) || 30),
+    overheadPerUnit:
+      overheadPerUnit !== undefined
+        ? Math.max(0, Number(overheadPerUnit) || 0)
+        : matchedRecipe?.overheadPerUnit ?? 0.75,
+    sellingPricePerUnit:
+      sellingPricePerUnit !== undefined
+        ? Math.max(0, Number(sellingPricePerUnit) || 0)
+        : matchedRecipe?.defaultSellingPrice ?? 15,
+    budgetLimit: budgetLimit !== undefined ? Math.max(0, Number(budgetLimit) || 0) : defaultBudget,
+    plannedDate: String(plannedDate || new Date().toISOString().slice(0, 10)),
+    expectedWastagePct:
+      expectedWastagePct !== undefined ? Number(expectedWastagePct) : undefined,
+    ingredients,
+    recipes,
+    plans,
+    logs,
+    defaultBudget,
+  });
+
+  res.json(result);
+});
+
+// ---------------- SAVED BUSINESS LOCATIONS (KITCHEN, SUPPLIERS, DELIVERY STOPS) ----------------
+
+app.get('/api/locations', requireAuth, (req: AuthedRequest, res: Response) => {
+  res.json({ locations: getSavedLocationsByUser(req.userId!) });
+});
+
+app.post('/api/locations', requireAuth, (req: AuthedRequest, res: Response) => {
+  const userId = req.userId!;
+  const { label, role, placeId, placeName, formattedAddress, lat, lng, notes } = req.body ?? {};
+  const cleanPlaceId = String(placeId || '').trim();
+  const cleanPlaceName = String(placeName || label || '').trim();
+  const cleanRole = ['kitchen', 'supplier', 'delivery', 'bazaar'].includes(String(role))
+    ? String(role)
+    : 'supplier';
+  const numLat = Number(lat);
+  const numLng = Number(lng);
+
+  if (!cleanPlaceId || !cleanPlaceName || !Number.isFinite(numLat) || !Number.isFinite(numLng)) {
+    res.status(400).json({ error: 'Valid Google Place ID, name, and coordinates are required.' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  if (cleanRole === 'kitchen') {
+    db.prepare(`DELETE FROM saved_locations WHERE user_id = ? AND role = 'kitchen'`).run(userId);
+  } else {
+    const existing = db
+      .prepare('SELECT id FROM saved_locations WHERE user_id = ? AND place_id = ? AND role = ?')
+      .get(userId, cleanPlaceId, cleanRole) as { id: number } | undefined;
+    if (existing) {
+      db.prepare(
+        `UPDATE saved_locations
+         SET label = ?, place_name = ?, formatted_address = ?, lat = ?, lng = ?, notes = ?, updated_at = ?
+         WHERE id = ? AND user_id = ?`
+      ).run(
+        String(label || cleanPlaceName).trim(),
+        cleanPlaceName,
+        String(formattedAddress || '').trim(),
+        numLat,
+        numLng,
+        String(notes || '').trim(),
+        now,
+        existing.id,
+        userId
+      );
+      res.json({ locations: getSavedLocationsByUser(userId) });
+      return;
+    }
+  }
+
+  db.prepare(
+    `INSERT INTO saved_locations (user_id, label, role, place_id, place_name, formatted_address, lat, lng, notes, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    userId,
+    String(label || cleanPlaceName).trim(),
+    cleanRole,
+    cleanPlaceId,
+    cleanPlaceName,
+    String(formattedAddress || '').trim(),
+    numLat,
+    numLng,
+    String(notes || '').trim(),
+    now
+  );
+
+  res.status(201).json({ locations: getSavedLocationsByUser(userId) });
+});
+
+app.delete('/api/locations/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+  db.prepare('DELETE FROM saved_locations WHERE id = ? AND user_id = ?').run(
+    Number(req.params.id),
+    req.userId
+  );
+  res.json({ locations: getSavedLocationsByUser(req.userId!) });
+});
+
 // ---------------- SERVER STARTUP ----------------
 
 async function startServer() {
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {

@@ -4,8 +4,10 @@ import {
   Calculator,
   ChefHat,
   ClipboardList,
+  Cpu,
   LayoutDashboard,
   LogOut,
+  MapPin,
   Menu,
   Package,
   Plus,
@@ -24,6 +26,8 @@ import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButto
 import { ReceiptScannerView } from './components/ReceiptScannerView';
 import { ReportsView } from './components/ReportsView';
 import { SettingsView } from './components/SettingsView';
+import { SupplyMapsView } from './components/SupplyMapsView';
+import { SvmAnalyticsView } from './components/SvmAnalyticsView';
 import { apiRequest } from './lib/api';
 import type {
   BudgetSetting,
@@ -33,6 +37,7 @@ import type {
   ProductionPlan,
   ReceiptRecord,
   Recipe,
+  SavedLocation,
   StockMovement,
   UserProfile,
 } from './types';
@@ -40,20 +45,24 @@ import type {
 type NavTab =
   | 'dashboard'
   | 'planner'
+  | 'svm'
   | 'inventory'
   | 'scanner'
   | 'calculator'
   | 'analyzer'
+  | 'maps'
   | 'reports'
   | 'settings';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; Icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Dashboard', Icon: LayoutDashboard },
   { id: 'planner', label: 'AI Planner', Icon: Sparkles },
+  { id: 'svm', label: 'SVM & Efficiency', Icon: Cpu },
   { id: 'inventory', label: 'Ingredients & Stock', Icon: Package },
   { id: 'scanner', label: 'Receipt Scanner', Icon: Receipt },
   { id: 'calculator', label: 'Cost Calculator', Icon: Calculator },
   { id: 'analyzer', label: 'Cost & Budgets', Icon: BarChart3 },
+  { id: 'maps', label: 'Maps & Routes', Icon: MapPin },
   { id: 'reports', label: 'Tracking & Reports', Icon: ClipboardList },
   { id: 'settings', label: 'Profile & Settings', Icon: Settings },
 ];
@@ -73,14 +82,23 @@ export default function App() {
   const [logs, setLogs] = useState<ProductionLog[]>([]);
   const [receipts, setReceipts] = useState<ReceiptRecord[]>([]);
   const [budgets, setBudgets] = useState<BudgetSetting[]>([]);
+  const [savedLocations, setSavedLocations] = useState<SavedLocation[]>([]);
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+  const [mapInitialSearch, setMapInitialSearch] = useState<string | null>(null);
 
   const [restockTargetId, setRestockTargetId] = useState<number | null>(null);
   const [preselectedPlanForLog, setPreselectedPlanForLog] = useState<ProductionPlan | null>(null);
 
+  useEffect(() => {
+    const onQuotaExceeded = () => setMapsQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
+
   const refreshWorkspace = useCallback(async (authToken: string) => {
     setLoadingData(true);
     try {
-      const [dashRes, ingRes, movRes, recRes, planRes, logRes, rcptRes, budRes] =
+      const [dashRes, ingRes, movRes, recRes, planRes, logRes, rcptRes, budRes, locRes] =
         await Promise.all([
           apiRequest<DashboardSummary>('/api/dashboard', {}, authToken),
           apiRequest<{ ingredients: Ingredient[] }>('/api/ingredients', {}, authToken),
@@ -90,6 +108,7 @@ export default function App() {
           apiRequest<{ logs: ProductionLog[] }>('/api/logs', {}, authToken),
           apiRequest<{ receipts: ReceiptRecord[] }>('/api/receipts', {}, authToken),
           apiRequest<{ budgets: BudgetSetting[] }>('/api/budgets', {}, authToken),
+          apiRequest<{ locations: SavedLocation[] }>('/api/locations', {}, authToken),
         ]);
 
       setDashboard(dashRes);
@@ -100,6 +119,7 @@ export default function App() {
       setLogs(logRes.logs);
       setReceipts(rcptRes.receipts);
       setBudgets(budRes.budgets);
+      setSavedLocations(locRes.locations);
     } finally {
       setLoadingData(false);
     }
@@ -274,6 +294,22 @@ export default function App() {
 
       {/* Main Content Area */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
+        {mapsQuotaExceeded && (
+          <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm no-print">
+            <span>
+              Google Maps Platform quota reached. If you are the app owner, visit{' '}
+              <a
+                href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline font-semibold text-amber-950 hover:text-amber-800"
+              >
+                maps developer site
+              </a>{' '}
+              for instructions to update your account.
+            </span>
+          </div>
+        )}
         {/* Top Bar Contract: Breadcrumb + 1 Primary Action */}
         <header className="sticky top-0 z-30 h-12 sm:h-16 border-b border-slate-200 bg-white/95 backdrop-blur px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4 no-print">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -338,6 +374,15 @@ export default function App() {
             />
           )}
 
+          {activeTab === 'svm' && (
+            <SvmAnalyticsView
+              token={token}
+              currency={user.currency}
+              defaultBudget={user.defaultBudget}
+              recipes={recipes}
+            />
+          )}
+
           {activeTab === 'inventory' && (
             <InventoryView
               token={token}
@@ -346,6 +391,10 @@ export default function App() {
               movements={movements}
               initialRestockId={restockTargetId}
               onClearInitialRestock={() => setRestockTargetId(null)}
+              onFindSupplierOnMap={(query) => {
+                setMapInitialSearch(query);
+                setActiveTab('maps');
+              }}
               onRefreshAll={() => refreshWorkspace(token)}
             />
           )}
@@ -378,6 +427,19 @@ export default function App() {
               plans={plans}
               budgets={budgets}
               onRefreshAll={() => refreshWorkspace(token)}
+            />
+          )}
+
+          {activeTab === 'maps' && (
+            <SupplyMapsView
+              token={token}
+              currency={user.currency}
+              ingredients={ingredients}
+              recipes={recipes}
+              savedLocations={savedLocations}
+              initialSearchQuery={mapInitialSearch}
+              onClearInitialSearch={() => setMapInitialSearch(null)}
+              onLocationsUpdated={(locs) => setSavedLocations(locs)}
             />
           )}
 

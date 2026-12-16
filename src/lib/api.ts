@@ -14,6 +14,14 @@ export function formatQty(qty: number, unit = ''): string {
   return unit ? `${formatted} ${unit}` : formatted;
 }
 
+export function formatUnitCost(costPerUnit: number, currency = 'RM', unit = ''): string {
+  const num = Number.isFinite(costPerUnit) ? costPerUnit : 0;
+  const rounded6 = Number(num.toFixed(6));
+  const str4 = num.toFixed(4);
+  const display = Number(str4) === rounded6 ? str4 : String(rounded6);
+  return unit ? `${currency} ${display}/${unit}` : `${currency} ${display}`;
+}
+
 export function downloadCsv(filename: string, rows: Array<Record<string, unknown>>): void {
   if (rows.length === 0) return;
   const headers = Object.keys(rows[0]);

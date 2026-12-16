@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { LogOut, Plus, Shield, Trash2, Utensils } from 'lucide-react';
+import { LogOut, Plus, RefreshCw, Shield, Trash2, Utensils } from 'lucide-react';
 import { apiRequest, formatMoney } from '../lib/api';
+import { matchKekBatikVariant } from '../lib/kekBatikCatalog';
 import type { Ingredient, Recipe, RecipeItem, UserProfile } from '../types';
 
 interface SettingsViewProps {
@@ -52,6 +53,7 @@ export function SettingsView({
       : []
   );
   const [savingRecipe, setSavingRecipe] = useState(false);
+  const [syncingKekBatik, setSyncingKekBatik] = useState(false);
 
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
@@ -158,6 +160,27 @@ export function SettingsView({
   const handleDeleteRecipe = async (id: number) => {
     await apiRequest(`/api/recipes/${id}`, { method: 'DELETE' }, token);
     await onRefreshAll();
+  };
+
+  const handleSyncKekBatik = async () => {
+    setError('');
+    setNotice('');
+    setSyncingKekBatik(true);
+    try {
+      const res = await apiRequest<{ addedIngredients: number; syncedRecipes: number }>(
+        '/api/recipes/sync-kek-batik',
+        { method: 'POST' },
+        token
+      );
+      await onRefreshAll();
+      setNotice(
+        `Synced 4 Kek Batik catalog (${res.syncedRecipes} recipe(s) updated, ${res.addedIngredients} ingredient(s) added).`
+      );
+    } catch (err: any) {
+      setError(err.message || 'Unable to sync Kek Batik catalog.');
+    } finally {
+      setSyncingKekBatik(false);
+    }
   };
 
   return (
@@ -328,37 +351,58 @@ export function SettingsView({
 
         {/* Recipe Catalog Manager */}
         <div className="lg:col-span-6 rounded-xl border border-slate-200 bg-white p-5 sm:p-6 space-y-5">
-          <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
-            <Utensils className="h-4 w-4 text-emerald-700" />
-            <div>
-              <h3 className="font-display text-base font-semibold text-slate-900">
-                Product Recipes & BOM Catalog ({recipes.length})
-              </h3>
-              <p className="text-xs text-slate-500">
-                Manage standard ingredient quantities per unit for the Planner & Cost Calculator
-              </p>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+            <div className="flex items-center gap-2">
+              <Utensils className="h-4 w-4 text-emerald-700" />
+              <div>
+                <h3 className="font-display text-base font-semibold text-slate-900">
+                  Product Recipes & BOM Catalog ({recipes.length})
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Manage standard ingredient quantities per unit for the Planner & Cost Calculator
+                </p>
+              </div>
             </div>
+            <button
+              type="button"
+              onClick={handleSyncKekBatik}
+              disabled={syncingKekBatik}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${syncingKekBatik ? 'animate-spin' : ''}`} />
+              <span>{syncingKekBatik ? 'Syncing...' : 'Sync 4 Kek Batik'}</span>
+            </button>
           </div>
 
-          <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg max-h-64 overflow-y-auto">
-            {recipes.map((r) => (
-              <div key={r.id} className="flex items-center justify-between px-3.5 py-2.5 text-xs">
-                <div className="min-w-0 pr-3">
-                  <p className="font-semibold text-slate-900">{r.name}</p>
-                  <p className="text-slate-500 truncate">
-                    {r.yieldUnit} · Price {formatMoney(r.defaultSellingPrice, currency)} ·{' '}
-                    {r.items.length} ingredients
-                  </p>
+          <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg max-h-72 overflow-y-auto">
+            {recipes.map((r) => {
+              const variant = matchKekBatikVariant(r.name);
+              return (
+                <div key={r.id} className="flex items-start justify-between px-3.5 py-2.5 text-xs">
+                  <div className="min-w-0 pr-3 space-y-0.5">
+                    <p className="font-semibold text-slate-900">{r.name}</p>
+                    <p className="text-slate-500">
+                      {r.yieldUnit} · Price {formatMoney(r.defaultSellingPrice, currency)} ·{' '}
+                      {r.items.length} ingredients
+                    </p>
+                    {variant && (
+                      <p className="text-[11px] text-slate-500">
+                        {variant.tiers
+                          .map((t) => `${t.label}: ${currency} ${t.minPrice}–${t.maxPrice}`)
+                          .join(' | ')}
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteRecipe(r.id)}
+                    className="text-slate-400 hover:text-red-600 cursor-pointer shrink-0 pt-0.5"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => handleDeleteRecipe(r.id)}
-                  className="text-slate-400 hover:text-red-600 cursor-pointer shrink-0"
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <form onSubmit={handleCreateRecipe} className="space-y-3 border-t border-slate-200 pt-4">
