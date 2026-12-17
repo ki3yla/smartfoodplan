@@ -20,7 +20,6 @@ import {
   getPlansByUser,
   getReceiptsByUser,
   getRecipesByUser,
-  getSavedLocationsByUser,
   getStockMovementsByUser,
   initDatabase,
   mapPlanRow,
@@ -1600,83 +1599,6 @@ app.post('/api/svm/predict', requireAuth, (req: AuthedRequest, res: Response) =>
   });
 
   res.json(result);
-});
-
-// ---------------- SAVED BUSINESS LOCATIONS (KITCHEN, SUPPLIERS, DELIVERY STOPS) ----------------
-
-app.get('/api/locations', requireAuth, (req: AuthedRequest, res: Response) => {
-  res.json({ locations: getSavedLocationsByUser(req.userId!) });
-});
-
-app.post('/api/locations', requireAuth, (req: AuthedRequest, res: Response) => {
-  const userId = req.userId!;
-  const { label, role, placeId, placeName, formattedAddress, lat, lng, notes } = req.body ?? {};
-  const cleanPlaceId = String(placeId || '').trim();
-  const cleanPlaceName = String(placeName || label || '').trim();
-  const cleanRole = ['kitchen', 'supplier', 'delivery', 'bazaar'].includes(String(role))
-    ? String(role)
-    : 'supplier';
-  const numLat = Number(lat);
-  const numLng = Number(lng);
-
-  if (!cleanPlaceId || !cleanPlaceName || !Number.isFinite(numLat) || !Number.isFinite(numLng)) {
-    res.status(400).json({ error: 'Valid Google Place ID, name, and coordinates are required.' });
-    return;
-  }
-
-  const now = new Date().toISOString();
-  if (cleanRole === 'kitchen') {
-    db.prepare(`DELETE FROM saved_locations WHERE user_id = ? AND role = 'kitchen'`).run(userId);
-  } else {
-    const existing = db
-      .prepare('SELECT id FROM saved_locations WHERE user_id = ? AND place_id = ? AND role = ?')
-      .get(userId, cleanPlaceId, cleanRole) as { id: number } | undefined;
-    if (existing) {
-      db.prepare(
-        `UPDATE saved_locations
-         SET label = ?, place_name = ?, formatted_address = ?, lat = ?, lng = ?, notes = ?, updated_at = ?
-         WHERE id = ? AND user_id = ?`
-      ).run(
-        String(label || cleanPlaceName).trim(),
-        cleanPlaceName,
-        String(formattedAddress || '').trim(),
-        numLat,
-        numLng,
-        String(notes || '').trim(),
-        now,
-        existing.id,
-        userId
-      );
-      res.json({ locations: getSavedLocationsByUser(userId) });
-      return;
-    }
-  }
-
-  db.prepare(
-    `INSERT INTO saved_locations (user_id, label, role, place_id, place_name, formatted_address, lat, lng, notes, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    userId,
-    String(label || cleanPlaceName).trim(),
-    cleanRole,
-    cleanPlaceId,
-    cleanPlaceName,
-    String(formattedAddress || '').trim(),
-    numLat,
-    numLng,
-    String(notes || '').trim(),
-    now
-  );
-
-  res.status(201).json({ locations: getSavedLocationsByUser(userId) });
-});
-
-app.delete('/api/locations/:id', requireAuth, (req: AuthedRequest, res: Response) => {
-  db.prepare('DELETE FROM saved_locations WHERE id = ? AND user_id = ?').run(
-    Number(req.params.id),
-    req.userId
-  );
-  res.json({ locations: getSavedLocationsByUser(req.userId!) });
 });
 
 // ---------------- SERVER STARTUP ----------------

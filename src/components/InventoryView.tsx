@@ -4,7 +4,6 @@ import {
   Check,
   DollarSign,
   Edit3,
-  MapPin,
   Plus,
   Search,
   Trash2,
@@ -21,7 +20,6 @@ interface InventoryViewProps {
   movements: StockMovement[];
   initialRestockId?: number | null;
   onClearInitialRestock?: () => void;
-  onFindSupplierOnMap?: (query: string) => void;
   onRefreshAll: () => Promise<void>;
 }
 
@@ -40,7 +38,6 @@ export function InventoryView({
   movements,
   initialRestockId,
   onClearInitialRestock,
-  onFindSupplierOnMap,
   onRefreshAll,
 }: InventoryViewProps) {
   const [activeTab, setActiveTab] = useState<'stock' | 'history'>('stock');
@@ -450,17 +447,6 @@ export function InventoryView({
             </button>
           )}
 
-          {onFindSupplierOnMap && (
-            <button
-              type="button"
-              onClick={() => onFindSupplierOnMap('baking ingredient supply store')}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <MapPin className="h-4 w-4 text-emerald-700" />
-              <span className="hidden sm:inline">Supplier Map</span>
-            </button>
-          )}
-
           <button
             type="button"
             onClick={openCreateForm}
@@ -638,19 +624,6 @@ export function InventoryView({
                         {!priceEditMode && (
                           <td className="py-3 px-4 text-right">
                             <div className="inline-flex items-center gap-1.5">
-                              {onFindSupplierOnMap && ing.stockQty <= ing.minStockQty && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    onFindSupplierOnMap(ing.supplier || `${ing.name} supplier`)
-                                  }
-                                  title={`Locate ${ing.supplier || 'supplier'} on Google Maps`}
-                                  className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100 cursor-pointer"
-                                >
-                                  <MapPin className="h-3.5 w-3.5" />
-                                  <span>Find</span>
-                                </button>
-                              )}
                               <button
                                 type="button"
                                 onClick={() => {

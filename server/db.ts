@@ -8,7 +8,6 @@ import type {
   ReceiptRecord,
   Recipe,
   RecipeItem,
-  SavedLocation,
   StockMovement,
   UserProfile,
 } from '../src/types.ts';
@@ -1312,28 +1311,5 @@ export function getBudgetsByUser(userId: number): BudgetSetting[] {
     amountLimit: r.amount_limit,
     active: Boolean(r.active),
     createdAt: r.created_at,
-  }));
-}
-
-export function getSavedLocationsByUser(userId: number): SavedLocation[] {
-  const rows = db
-    .prepare(
-      `SELECT * FROM saved_locations
-       WHERE user_id = ?
-       ORDER BY CASE WHEN role = 'kitchen' THEN 0 ELSE 1 END, updated_at DESC, id DESC`
-    )
-    .all(userId) as any[];
-  return rows.map((r) => ({
-    id: r.id,
-    userId: r.user_id,
-    label: r.label,
-    role: r.role,
-    placeId: r.place_id,
-    placeName: r.place_name,
-    formattedAddress: r.formatted_address,
-    lat: Number(r.lat),
-    lng: Number(r.lng),
-    notes: r.notes,
-    updatedAt: r.updated_at,
   }));
 }

@@ -229,22 +229,6 @@ export interface DashboardSummary {
   }>;
 }
 
-export type SavedLocationRole = 'kitchen' | 'supplier' | 'delivery' | 'bazaar';
-
-export interface SavedLocation {
-  id: number;
-  userId: number;
-  label: string;
-  role: SavedLocationRole;
-  placeId: string;
-  placeName: string;
-  formattedAddress: string;
-  lat: number;
-  lng: number;
-  notes: string;
-  updatedAt: string;
-}
-
 export interface CostFactorImpact {
   id: string;
   factor: string;
