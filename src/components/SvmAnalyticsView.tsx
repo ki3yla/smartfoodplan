@@ -129,7 +129,7 @@ export function SvmAnalyticsView({
         Category: overview.modelMetrics.kernel,
         WeightOrValue: `R2=${overview.modelMetrics.r2Score}`,
         SecondaryMetric: `MAE=${overview.modelMetrics.mae} | RMSE=${overview.modelMetrics.rmse}`,
-        Status: `SVC Acc ${overview.modelMetrics.classificationAccuracyPct}%`,
+        Status: `In-sample fit (no holdout split)`,
         Detail: `SV=${overview.modelMetrics.supportVectorsCount}/${overview.modelMetrics.trainingSamples}`,
       },
       ...overview.efficiency.planComparisons.map((c) => ({
@@ -259,12 +259,12 @@ export function SvmAnalyticsView({
             </p>
           </div>
           <div className="rounded-xl border border-slate-200 bg-white p-4">
-            <p className="text-xs text-slate-500">SVC Planning Accuracy</p>
-            <p className="mt-1 font-mono text-2xl font-bold text-emerald-700 tabular-nums">
-              {metrics.classificationAccuracyPct}%
+            <p className="text-xs text-slate-500">Training Samples</p>
+            <p className="mt-1 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+              {metrics.trainingSamples}
             </p>
             <p className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
-              {metrics.trainingSamples} training batches · RBF kernel
+              RBF kernel · in-sample fit only
             </p>
           </div>
           <div className="rounded-xl border border-slate-200 bg-white p-4">

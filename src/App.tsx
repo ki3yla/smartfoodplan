@@ -4,7 +4,6 @@ import {
   Calculator,
   ChefHat,
   ClipboardList,
-  Cpu,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -25,7 +24,6 @@ import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButto
 import { ReceiptScannerView } from './components/ReceiptScannerView';
 import { ReportsView } from './components/ReportsView';
 import { SettingsView } from './components/SettingsView';
-import { SvmAnalyticsView } from './components/SvmAnalyticsView';
 import { apiRequest } from './lib/api';
 import type {
   BudgetSetting,
@@ -42,7 +40,6 @@ import type {
 type NavTab =
   | 'dashboard'
   | 'planner'
-  | 'svm'
   | 'inventory'
   | 'scanner'
   | 'calculator'
@@ -53,7 +50,6 @@ type NavTab =
 const NAV_ITEMS: Array<{ id: NavTab; label: string; Icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Dashboard', Icon: LayoutDashboard },
   { id: 'planner', label: 'AI Planner', Icon: Sparkles },
-  { id: 'svm', label: 'SVM & Efficiency', Icon: Cpu },
   { id: 'inventory', label: 'Ingredients & Stock', Icon: Package },
   { id: 'scanner', label: 'Receipt Scanner', Icon: Receipt },
   { id: 'calculator', label: 'Cost Calculator', Icon: Calculator },
@@ -339,15 +335,6 @@ export default function App() {
                 setPreselectedPlanForLog(plan);
                 setActiveTab('reports');
               }}
-            />
-          )}
-
-          {activeTab === 'svm' && (
-            <SvmAnalyticsView
-              token={token}
-              currency={user.currency}
-              defaultBudget={user.defaultBudget}
-              recipes={recipes}
             />
           )}
 
