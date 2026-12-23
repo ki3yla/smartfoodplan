@@ -34,12 +34,6 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   const [resetStep, setResetStep] = useState<'request' | 'verify'>('request');
   const [resetCode, setResetCode] = useState('');
   const [newPassword, setNewPassword] = useState('');
-  const [outboxPreview, setOutboxPreview] = useState<{
-    to: string;
-    subject: string;
-    code: string;
-    expiresAt: string;
-  } | null>(null);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -110,15 +104,11 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
       const res = await apiRequest<{
         ok: boolean;
         message: string;
-        outboxPreview?: { to: string; subject: string; code: string; expiresAt: string };
       }>('/api/auth/forgot-password', {
         method: 'POST',
         body: JSON.stringify({ email: forgotEmail }),
       });
       setNotice(res.message);
-      if (res.outboxPreview) {
-        setOutboxPreview(res.outboxPreview);
-      }
       setResetStep('verify');
     } catch (err: any) {
       setError(err.message || 'Unable to send reset code.');
@@ -143,7 +133,6 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
       });
       setNotice(res.message);
       setLoginEmail(forgotEmail);
-      setOutboxPreview(null);
       setResetStep('request');
       setResetCode('');
       setNewPassword('');
@@ -487,17 +476,10 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
                 </form>
               ) : (
                 <form onSubmit={handleConfirmReset} className="space-y-4">
-                  {outboxPreview && (
-                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs space-y-1">
-                      <p className="font-semibold text-slate-800">
-                        Mail Outbox Preview ({outboxPreview.to})
-                      </p>
-                      <p className="text-slate-600">{outboxPreview.subject}</p>
-                      <p className="font-mono text-base font-bold text-emerald-700 tracking-widest pt-1">
-                        {outboxPreview.code}
-                      </p>
-                    </div>
-                  )}
+                  <p className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+                    Enter the 6-digit verification code sent to your email address. The code
+                    expires in 15 minutes.
+                  </p>
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -536,7 +518,6 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
                       type="button"
                       onClick={() => {
                         setResetStep('request');
-                        setOutboxPreview(null);
                       }}
                       className="rounded-lg border border-slate-300 px-3 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                     >

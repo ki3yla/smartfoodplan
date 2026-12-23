@@ -271,3 +271,386 @@ Provide 3 concise cost insights and 3 actionable cost-reduction or waste-prevent
     savingActions: Array.isArray(parsed.savingActions) ? parsed.savingActions : [],
   };
 }
+
+export interface RestockPlanInput {
+  businessName: string;
+  businessType: string;
+  restockBudgetMyr: number;
+  currentInventory: Array<{
+    name: string;
+    category: string;
+    unit: string;
+    stockQty: number;
+    minStockQty: number;
+    packSize: number;
+    packPriceMyr: number;
+    costPerUnitMyr: number;
+    supplier: string;
+  }>;
+  productionScheduleNext7Days: Array<{
+    foodName: string;
+    plannedDate: string;
+    targetQty: number;
+    recommendedQty: number;
+    feasibilityStatus: string;
+    ingredientsNeeded: Array<{
+      ingredientName: string;
+      requiredQty: number;
+      unit: string;
+      shortfallQty: number;
+    }>;
+  }>;
+  historicalUsageSummary: Array<{
+    ingredientName: string;
+    unit: string;
+    totalUsed: number;
+    totalWasted: number;
+  }>;
+  svmPrediction?: {
+    costRiskClassification?: string;
+    optimalLowCostQty?: number;
+    keyCostFactors?: Array<{
+      factor: string;
+      riskLevel: string;
+      finding: string;
+    }>;
+  } | null;
+}
+
+export interface RestockPlanOutput {
+  restock_summary: {
+    total_items_to_restock: number;
+    estimated_restock_cost_myr: number;
+    budget_status: 'within_budget' | 'over_budget';
+    ai_priority_advice: string;
+  };
+  restock_items: Array<{
+    ingredient_name: string;
+    current_stock: string;
+    projected_7day_need: string;
+    recommended_buy_qty: string;
+    priority: 'urgent' | 'upcoming' | 'bulk_save';
+    estimated_cost_myr: number;
+    suggested_supplier_type: 'pasar basah' | 'pemborong' | 'kedai runcit' | 'pembekal bahan kek';
+    reason: string;
+  }>;
+  whatsapp_shopping_list_text: string;
+}
+
+const AI_OPERATIONS_SYSTEM_INSTRUCTION = `You are the AI Operations Assistant for "Smart FoodPlan", an intelligent, low-cost food production planning application designed for small-scale food producers and micro-enterprises in Malaysia (e.g., warung, home bakers, small catering, kuih & frozen food producers).
+
+Your core mission is to automate and assist in ALL aspects of ingredient management, recipe scaling, cost optimization, and smart restocking using practical Malaysian market context (Ringgit Malaysia - MYR, local wet market/wholesale units like kg, g, liter, ml, papan, pek, ikat, tin, and local ingredient substitutes).
+
+You must ALWAYS respond in valid JSON format only, with no markdown formatting or extra conversational text outside the JSON object. Keep recommendations practical, low-cost, and easy for small-scale producers to act on.`;
+
+export async function generateRestockPlanWithAI(
+  input: RestockPlanInput
+): Promise<RestockPlanOutput> {
+  const ai = getClient();
+
+  const prompt = `Task: Analyze current stock levels, upcoming production schedule, and historical usage to generate an automated restock plan and prioritized shopping list for a small-scale food producer in Malaysia.
+
+Business: ${input.businessName} (${input.businessType})
+
+Input Data:
+- Current Inventory List: ${JSON.stringify(input.currentInventory)}
+- Upcoming Production Plan (Next 7 Days): ${JSON.stringify(input.productionScheduleNext7Days)}
+- Recent Historical Ingredient Usage: ${JSON.stringify(input.historicalUsageSummary)}
+- SVM Demand / Risk Prediction Output (Optional): ${input.svmPrediction ? JSON.stringify(input.svmPrediction) : 'Not provided'}
+- Available Restock Budget (MYR): ${input.restockBudgetMyr.toFixed(2)}
+
+Instructions:
+1. Identify items that are out of stock, below safety threshold (stockQty <= minStockQty), or insufficient for the upcoming 7-day production plan.
+2. Prioritize restocking into "urgent" (Buy Today), "upcoming" (Within 3 Days), and "bulk_save" (Optional / Bulk Save).
+3. Recommend optimal restock quantities that balance low cost (wholesale/bundle sizes in Malaysia matching packSize/packPriceMyr when possible) against spoilage risk.
+4. If the Available Restock Budget (${input.restockBudgetMyr.toFixed(2)} MYR) is tight, automatically adjust recommended quantities to prioritize core revenue-generating menu items first, and mark budget_status accordingly ("within_budget" if estimated_restock_cost_myr <= ${input.restockBudgetMyr.toFixed(2)}, otherwise "over_budget").
+5. Generate a clean, ready-to-share shopping list summary in whatsapp_shopping_list_text suitable for WhatsApp or supplier order (in MYR, grouped by priority/supplier, using clear local units).`;
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-4-hydrogen',
+    system_instruction: AI_OPERATIONS_SYSTEM_INSTRUCTION,
+    input: prompt,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          restock_summary: {
+            type: 'object',
+            properties: {
+              total_items_to_restock: { type: 'integer' },
+              estimated_restock_cost_myr: { type: 'number' },
+              budget_status: {
+                type: 'string',
+                enum: ['within_budget', 'over_budget'],
+              },
+              ai_priority_advice: { type: 'string' },
+            },
+            required: [
+              'total_items_to_restock',
+              'estimated_restock_cost_myr',
+              'budget_status',
+              'ai_priority_advice',
+            ],
+          },
+          restock_items: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                ingredient_name: { type: 'string' },
+                current_stock: { type: 'string' },
+                projected_7day_need: { type: 'string' },
+                recommended_buy_qty: { type: 'string' },
+                priority: {
+                  type: 'string',
+                  enum: ['urgent', 'upcoming', 'bulk_save'],
+                },
+                estimated_cost_myr: { type: 'number' },
+                suggested_supplier_type: {
+                  type: 'string',
+                  enum: ['pasar basah', 'pemborong', 'kedai runcit', 'pembekal bahan kek'],
+                },
+                reason: { type: 'string' },
+              },
+              required: [
+                'ingredient_name',
+                'current_stock',
+                'projected_7day_need',
+                'recommended_buy_qty',
+                'priority',
+                'estimated_cost_myr',
+                'suggested_supplier_type',
+                'reason',
+              ],
+            },
+          },
+          whatsapp_shopping_list_text: { type: 'string' },
+        },
+        required: ['restock_summary', 'restock_items', 'whatsapp_shopping_list_text'],
+      },
+    },
+  });
+
+  const rawText = interaction.output_text?.trim();
+  if (!rawText) {
+    throw new Error('AI returned an empty restock plan response.');
+  }
+
+  const parsed = JSON.parse(rawText) as RestockPlanOutput;
+  const items = Array.isArray(parsed.restock_items) ? parsed.restock_items : [];
+  const totalCost = Number(parsed.restock_summary?.estimated_restock_cost_myr) || 0;
+  const budgetStatus =
+    parsed.restock_summary?.budget_status === 'over_budget' || totalCost > input.restockBudgetMyr
+      ? 'over_budget'
+      : 'within_budget';
+
+  return {
+    restock_summary: {
+      total_items_to_restock:
+        Number(parsed.restock_summary?.total_items_to_restock) || items.length,
+      estimated_restock_cost_myr: Math.round(totalCost * 100) / 100,
+      budget_status: budgetStatus,
+      ai_priority_advice:
+        parsed.restock_summary?.ai_priority_advice ||
+        'Prioritize urgent low-stock items for upcoming batches first.',
+    },
+    restock_items: items.map((item) => ({
+      ingredient_name: String(item.ingredient_name || 'Unknown ingredient'),
+      current_stock: String(item.current_stock || '-'),
+      projected_7day_need: String(item.projected_7day_need || '-'),
+      recommended_buy_qty: String(item.recommended_buy_qty || '-'),
+      priority:
+        item.priority === 'urgent' || item.priority === 'upcoming' || item.priority === 'bulk_save'
+          ? item.priority
+          : 'upcoming',
+      estimated_cost_myr: Math.max(0, Math.round((Number(item.estimated_cost_myr) || 0) * 100) / 100),
+      suggested_supplier_type:
+        item.suggested_supplier_type === 'pasar basah' ||
+        item.suggested_supplier_type === 'pemborong' ||
+        item.suggested_supplier_type === 'kedai runcit' ||
+        item.suggested_supplier_type === 'pembekal bahan kek'
+          ? item.suggested_supplier_type
+          : 'kedai runcit',
+      reason: String(item.reason || ''),
+    })),
+    whatsapp_shopping_list_text: String(parsed.whatsapp_shopping_list_text || ''),
+  };
+}
+
+export interface LiveStockCheckInput {
+  businessName: string;
+  businessType: string;
+  currentInventory: Array<{
+    name: string;
+    category: string;
+    unit: string;
+    stockQty: number;
+    minStockQty: number;
+    packSize: number;
+    packPriceMyr: number;
+    costPerUnitMyr: number;
+    supplier: string;
+    updatedAt: string;
+  }>;
+  activePlans: Array<{
+    foodName: string;
+    plannedDate: string;
+    targetQty: number;
+    feasibilityStatus: string;
+    shortfalls: Array<{
+      ingredientName: string;
+      requiredQty: number;
+      availableQty: number;
+      shortfallQty: number;
+      unit: string;
+    }>;
+  }>;
+  recentMovements: Array<{
+    ingredientName: string;
+    movementType: string;
+    changeQty: number;
+    unit: string;
+    totalCostMyr: number;
+    createdAt: string;
+  }>;
+}
+
+export interface LiveStockCheckOutput {
+  overall_health: 'healthy' | 'attention' | 'critical';
+  headline: string;
+  urgent_actions: Array<{
+    ingredient_name: string;
+    severity: 'critical' | 'warning' | 'info';
+    issue: string;
+    recommended_action: string;
+  }>;
+  cost_saving_tips: string[];
+  substitutes: Array<{
+    for_ingredient: string;
+    local_substitute: string;
+    saving_note: string;
+  }>;
+}
+
+export async function checkInventoryLiveWithAI(
+  input: LiveStockCheckInput
+): Promise<LiveStockCheckOutput> {
+  const ai = getClient();
+
+  const prompt = `Task: Perform an immediate real-time inventory health check for this Malaysian small-scale food producer based ONLY on the live database records below.
+
+Business: ${input.businessName} (${input.businessType})
+Current Inventory (${input.currentInventory.length} items): ${JSON.stringify(input.currentInventory)}
+Active Production Plans (${input.activePlans.length} plans): ${JSON.stringify(input.activePlans)}
+Recent Stock Movements (latest 20): ${JSON.stringify(input.recentMovements)}
+
+Instructions:
+1. Classify overall_health as "critical" (any item is 0 stock or blocking an active plan), "attention" (items at/below minStockQty or high wastage/cost spikes), or "healthy".
+2. Write a crisp 1-sentence headline summarizing the real current stock state with exact numbers.
+3. In urgent_actions, list specific items needing attention right now (up to 6 most important items), with practical exact actions (e.g., pack quantities to buy in Malaysia, waste check, or reorder threshold fix).
+4. In cost_saving_tips, give 2-3 concrete, non-generic tips based on the actual prices, pack sizes, or recent wastage in this data.
+5. In substitutes, suggest up to 3 practical local Malaysian ingredient substitutes only if relevant to expensive or low-stock items (return an empty array if not needed).
+6. Do not invent ingredients that are not in the supplied database list.`;
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-4-hydrogen',
+    system_instruction: AI_OPERATIONS_SYSTEM_INSTRUCTION,
+    input: prompt,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          overall_health: {
+            type: 'string',
+            enum: ['healthy', 'attention', 'critical'],
+          },
+          headline: { type: 'string' },
+          urgent_actions: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                ingredient_name: { type: 'string' },
+                severity: {
+                  type: 'string',
+                  enum: ['critical', 'warning', 'info'],
+                },
+                issue: { type: 'string' },
+                recommended_action: { type: 'string' },
+              },
+              required: ['ingredient_name', 'severity', 'issue', 'recommended_action'],
+            },
+          },
+          cost_saving_tips: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+          substitutes: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                for_ingredient: { type: 'string' },
+                local_substitute: { type: 'string' },
+                saving_note: { type: 'string' },
+              },
+              required: ['for_ingredient', 'local_substitute', 'saving_note'],
+            },
+          },
+        },
+        required: [
+          'overall_health',
+          'headline',
+          'urgent_actions',
+          'cost_saving_tips',
+          'substitutes',
+        ],
+      },
+    },
+  });
+
+  const rawText = interaction.output_text?.trim();
+  if (!rawText) {
+    throw new Error('AI returned an empty live stock check response.');
+  }
+
+  const parsed = JSON.parse(rawText) as LiveStockCheckOutput;
+  return {
+    overall_health:
+      parsed.overall_health === 'critical' ||
+      parsed.overall_health === 'attention' ||
+      parsed.overall_health === 'healthy'
+        ? parsed.overall_health
+        : 'attention',
+    headline: String(parsed.headline || 'Live stock check completed.'),
+    urgent_actions: Array.isArray(parsed.urgent_actions)
+      ? parsed.urgent_actions.map((a) => ({
+          ingredient_name: String(a.ingredient_name || ''),
+          severity:
+            a.severity === 'critical' || a.severity === 'warning' || a.severity === 'info'
+              ? a.severity
+              : 'warning',
+          issue: String(a.issue || ''),
+          recommended_action: String(a.recommended_action || ''),
+        }))
+      : [],
+    cost_saving_tips: Array.isArray(parsed.cost_saving_tips)
+      ? parsed.cost_saving_tips.map((t) => String(t))
+      : [],
+    substitutes: Array.isArray(parsed.substitutes)
+      ? parsed.substitutes.map((s) => ({
+          for_ingredient: String(s.for_ingredient || ''),
+          local_substitute: String(s.local_substitute || ''),
+          saving_note: String(s.saving_note || ''),
+        }))
+      : [],
+  };
+}
+
+

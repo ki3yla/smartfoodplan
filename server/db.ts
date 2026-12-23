@@ -1120,7 +1120,9 @@ export function syncKekBatikCatalogForUser(userId: number): {
 }
 
 function syncAllKekBatikWorkspaces(): void {
-  const users = db.prepare('SELECT id FROM users').all() as Array<{ id: number }>;
+  const users = db
+    .prepare('SELECT id FROM users WHERE is_demo = 1')
+    .all() as Array<{ id: number }>;
   for (const u of users) {
     syncKekBatikCatalogForUser(u.id);
   }

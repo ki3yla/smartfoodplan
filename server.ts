@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -30,7 +31,9 @@ import {
 import { evaluateProductionPlan, generateAlternativePlans, round2 } from './server/feasibility.ts';
 import {
   analyzeCostOpportunitiesWithAI,
+  checkInventoryLiveWithAI,
   forecastDemandWithAI,
+  generateRestockPlanWithAI,
   scanReceiptWithAI,
 } from './server/gemini.ts';
 import { buildSvmResearchOverview, predictWithSvm } from './server/svm.ts';
@@ -188,7 +191,74 @@ app.post('/api/auth/demo', (_req: Request, res: Response) => {
   }
 });
 
-app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
+const RESET_RATE_WINDOW_MS = 15 * 60 * 1000;
+const FORGOT_IP_LIMIT = 10;
+const FORGOT_EMAIL_LIMIT = 3;
+const RESET_IP_LIMIT = 15;
+const RESET_EMAIL_LIMIT = 10;
+const MAX_RESET_CODE_ATTEMPTS = 5;
+const WEBHOOK_TIMEOUT_MS = 8000;
+
+const rateLimitBuckets = new Map<string, number[]>();
+const resetCodeAttempts = new Map<number, number>();
+
+function isRateLimited(key: string, maxRequests: number, windowMs = RESET_RATE_WINDOW_MS): boolean {
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  const recent = (rateLimitBuckets.get(key) || []).filter((ts) => ts > cutoff);
+  if (recent.length >= maxRequests) {
+    rateLimitBuckets.set(key, recent);
+    return true;
+  }
+  recent.push(now);
+  rateLimitBuckets.set(key, recent);
+
+  if (rateLimitBuckets.size > 5000) {
+    for (const [k, list] of rateLimitBuckets) {
+      const pruned = list.filter((ts) => ts > cutoff);
+      if (pruned.length === 0) rateLimitBuckets.delete(k);
+      else rateLimitBuckets.set(k, pruned);
+    }
+  }
+  return false;
+}
+
+function hashesMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'hex');
+  const bufB = Buffer.from(b, 'hex');
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function dispatchResetWebhook(webhookUrl: string, to: string, fullName: string, code: string): void {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
+
+  fetch(webhookUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      to,
+      subject: 'Smart FoodPlan Password Reset Code',
+      text: `Hi ${fullName}, your password reset code is ${code}. It expires in 15 minutes.`,
+    }),
+    signal: controller.signal,
+  })
+    .then((res) => {
+      if (!res.ok) {
+        console.error(`[auth][forgot-password] email webhook returned HTTP ${res.status}`);
+      }
+    })
+    .catch((err: any) => {
+      const kind = err?.name === 'AbortError' ? 'timeout' : 'network_error';
+      console.error(`[auth][forgot-password] email webhook dispatch failed (${kind})`);
+    })
+    .finally(() => {
+      clearTimeout(timer);
+    });
+}
+
+app.post('/api/auth/forgot-password', (req: Request, res: Response) => {
   try {
     const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@')) {
@@ -196,64 +266,64 @@ app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
       return;
     }
 
-    const userRow = db
-      .prepare('SELECT id, email, full_name, is_demo FROM users WHERE email = ?')
-      .get(cleanEmail) as any;
-
-    if (!userRow || userRow.is_demo === 1) {
-      // Avoid account enumeration while giving clear UX guidance
-      res.json({
-        ok: true,
-        message: 'If an account matches this email, a 6-digit verification code has been dispatched.',
-        deliveryMode: 'email',
+    const webhookUrl = process.env.EMAIL_WEBHOOK_URL?.trim();
+    if (!webhookUrl) {
+      res.status(503).json({
+        ok: false,
+        error:
+          'Password reset email delivery is not configured on this server. Please contact the administrator.',
       });
       return;
     }
 
-    const { code, codeHash, expiresAt } = generateResetCode();
-    const now = new Date().toISOString();
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (
+      isRateLimited(`forgot:ip:${clientIp}`, FORGOT_IP_LIMIT) ||
+      isRateLimited(`forgot:email:${cleanEmail}`, FORGOT_EMAIL_LIMIT)
+    ) {
+      res.status(429).json({
+        ok: false,
+        error: 'Too many password reset requests. Please try again later.',
+      });
+      return;
+    }
 
-    db.prepare(
-      'INSERT INTO password_resets (user_id, email, code_hash, expires_at, used, created_at) VALUES (?, ?, ?, ?, 0, ?)'
-    ).run(userRow.id, cleanEmail, codeHash, expiresAt, now);
+    const userRow = db
+      .prepare('SELECT id, email, full_name, is_demo FROM users WHERE email = ?')
+      .get(cleanEmail) as any;
 
-    // Optional external email webhook integration (e.g. Resend / custom SMTP relay)
-    const webhookUrl = process.env.EMAIL_WEBHOOK_URL;
-    if (webhookUrl) {
-      try {
-        await fetch(webhookUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            to: cleanEmail,
-            subject: 'Smart FoodPlan Password Reset Code',
-            text: `Hi ${userRow.full_name}, your password reset code is ${code}. It expires in 15 minutes.`,
-          }),
-        });
-        res.json({
-          ok: true,
-          message: 'Verification code sent to your email address.',
-          deliveryMode: 'email',
-        });
-        return;
-      } catch {
-        // Fall through to sandbox mail outbox preview if webhook fails
-      }
+    if (userRow && userRow.is_demo !== 1) {
+      const { code, codeHash, expiresAt } = generateResetCode();
+      const now = new Date().toISOString();
+
+      const issueCodeTx = db.transaction(() => {
+        const oldRows = db
+          .prepare('SELECT id FROM password_resets WHERE user_id = ? AND used = 0')
+          .all(userRow.id) as Array<{ id: number }>;
+        db.prepare('UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0').run(
+          userRow.id
+        );
+        for (const old of oldRows) {
+          resetCodeAttempts.delete(old.id);
+        }
+        db.prepare(
+          'INSERT INTO password_resets (user_id, email, code_hash, expires_at, used, created_at) VALUES (?, ?, ?, ?, 0, ?)'
+        ).run(userRow.id, cleanEmail, codeHash, expiresAt, now);
+      });
+      issueCodeTx();
+
+      // Dispatch asynchronously with timeout so response time never reveals account existence
+      dispatchResetWebhook(webhookUrl, cleanEmail, userRow.full_name, code);
     }
 
     res.json({
       ok: true,
-      message: 'Verification code generated via local Mail Outbox.',
-      deliveryMode: 'outbox_preview',
-      outboxPreview: {
-        to: cleanEmail,
-        subject: 'Smart FoodPlan — Password Reset Verification Code',
-        code,
-        expiresAt,
-      },
+      message: 'If an account matches this email, a 6-digit verification code has been dispatched.',
+      deliveryMode: 'email',
     });
-  } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Failed to initiate password reset.' });
+  } catch {
+    console.error('[auth][forgot-password] failed to process reset request');
+    res.status(500).json({ error: 'Failed to initiate password reset.' });
   }
 });
 
@@ -263,34 +333,69 @@ app.post('/api/auth/reset-password', (req: Request, res: Response) => {
     const code = String(req.body?.code || '').trim();
     const newPassword = String(req.body?.newPassword || '');
 
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (
+      isRateLimited(`reset:ip:${clientIp}`, RESET_IP_LIMIT) ||
+      (cleanEmail && isRateLimited(`reset:email:${cleanEmail}`, RESET_EMAIL_LIMIT))
+    ) {
+      res.status(429).json({
+        error: 'Too many verification attempts. Please try again later.',
+      });
+      return;
+    }
+
     if (!cleanEmail || !code || newPassword.length < 6) {
-      res.status(400).json({ error: 'Valid email, 6-digit code, and password (min 6 chars) are required.' });
+      res
+        .status(400)
+        .json({ error: 'Valid email, 6-digit code, and password (min 6 chars) are required.' });
       return;
     }
 
     const codeHash = hashToken(code);
     const now = new Date().toISOString();
-    const resetRow = db
+    const latestActive = db
       .prepare(
         `SELECT * FROM password_resets
-         WHERE email = ? AND code_hash = ? AND used = 0 AND expires_at > ?
+         WHERE email = ? AND used = 0 AND expires_at > ?
          ORDER BY id DESC LIMIT 1`
       )
-      .get(cleanEmail, codeHash, now) as any;
+      .get(cleanEmail, now) as any;
 
-    if (!resetRow) {
+    if (!latestActive) {
+      res.status(400).json({ error: 'Invalid or expired reset code.' });
+      return;
+    }
+
+    if (!hashesMatch(String(latestActive.code_hash || ''), codeHash)) {
+      const nextAttempts = (resetCodeAttempts.get(latestActive.id) || 0) + 1;
+      if (nextAttempts >= MAX_RESET_CODE_ATTEMPTS) {
+        db.prepare('UPDATE password_resets SET used = 1 WHERE id = ?').run(latestActive.id);
+        resetCodeAttempts.delete(latestActive.id);
+      } else {
+        resetCodeAttempts.set(latestActive.id, nextAttempts);
+      }
       res.status(400).json({ error: 'Invalid or expired reset code.' });
       return;
     }
 
     const newHash = hashPassword(newPassword);
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(newHash, resetRow.user_id);
-    db.prepare('UPDATE password_resets SET used = 1 WHERE id = ?').run(resetRow.id);
-    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(resetRow.user_id);
+    const applyResetTx = db.transaction(() => {
+      db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
+        newHash,
+        latestActive.user_id
+      );
+      db.prepare('UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0').run(
+        latestActive.user_id
+      );
+      db.prepare('DELETE FROM sessions WHERE user_id = ?').run(latestActive.user_id);
+    });
+    applyResetTx();
+    resetCodeAttempts.delete(latestActive.id);
 
     res.json({ ok: true, message: 'Password updated successfully. You may now sign in.' });
-  } catch (err: any) {
-    res.status(500).json({ error: err?.message || 'Password reset failed.' });
+  } catch {
+    console.error('[auth][reset-password] failed to complete password reset');
+    res.status(500).json({ error: 'Password reset failed.' });
   }
 });
 
@@ -774,6 +879,211 @@ app.delete('/api/ingredients/:id', requireAuth, (req: AuthedRequest, res: Respon
 
 app.get('/api/stock-movements', requireAuth, (req: AuthedRequest, res: Response) => {
   res.json({ movements: getStockMovementsByUser(req.userId!) });
+});
+
+app.post('/api/inventory/restock-plan', requireAuth, async (req: AuthedRequest, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as any;
+    const defaultBudget = Math.max(1, Number(userRow?.default_budget) || 550);
+    const rawBudget = Number(req.body?.restockBudget);
+    const restockBudgetMyr =
+      Number.isFinite(rawBudget) && rawBudget > 0 ? round2(rawBudget) : defaultBudget;
+
+    const ingredients = getIngredientsByUser(userId);
+    const recipes = getRecipesByUser(userId);
+    const plans = getPlansByUser(userId);
+    const logs = getLogsByUser(userId);
+    const budgets = getBudgetsByUser(userId);
+    const movements = getStockMovementsByUser(userId);
+
+    const today = new Date();
+    const todayStr = today.toISOString().slice(0, 10);
+    const nextWeek = new Date(today.getTime() + 7 * 24 * 60 * 60 * 1000);
+    const nextWeekStr = nextWeek.toISOString().slice(0, 10);
+
+    const plannedOnly = plans.filter((p) => p.status === 'planned');
+    const next7DayPlans = plannedOnly.filter(
+      (p) => p.plannedDate >= todayStr && p.plannedDate <= nextWeekStr
+    );
+    const schedulePlans = (next7DayPlans.length > 0 ? next7DayPlans : plannedOnly).slice(0, 10);
+
+    const usageMap = new Map<
+      string,
+      { ingredientName: string; unit: string; totalUsed: number; totalWasted: number }
+    >();
+    for (const m of movements) {
+      if (m.movementType !== 'production' && m.movementType !== 'wastage') continue;
+      const key = `${m.ingredientName.toLowerCase()}__${m.unit}`;
+      const existing = usageMap.get(key) || {
+        ingredientName: m.ingredientName,
+        unit: m.unit,
+        totalUsed: 0,
+        totalWasted: 0,
+      };
+      const absQty = Math.abs(m.changeQty);
+      if (m.movementType === 'production') {
+        existing.totalUsed = round2(existing.totalUsed + absQty);
+      } else {
+        existing.totalWasted = round2(existing.totalWasted + absQty);
+      }
+      usageMap.set(key, existing);
+    }
+
+    let svmPrediction: {
+      costRiskClassification?: string;
+      optimalLowCostQty?: number;
+      keyCostFactors?: Array<{ factor: string; riskLevel: string; finding: string }>;
+    } | null = null;
+    try {
+      const overview = buildSvmResearchOverview({
+        recipes,
+        ingredients,
+        plans,
+        logs,
+        budgets,
+        defaultBudget,
+      });
+      svmPrediction = {
+        costRiskClassification: overview.defaultPrediction?.svcClassification,
+        optimalLowCostQty: overview.defaultPrediction?.optimalLowCostQty,
+        keyCostFactors: overview.keyFactors.slice(0, 4).map((f) => ({
+          factor: f.factor,
+          riskLevel: f.riskLevel,
+          finding: f.finding,
+        })),
+      };
+    } catch {
+      svmPrediction = null;
+    }
+
+    const restockPlan = await generateRestockPlanWithAI({
+      businessName: userRow?.business_name || 'Smart FoodPlan Business',
+      businessType: userRow?.business_type || 'Small Food Producer',
+      restockBudgetMyr,
+      currentInventory: ingredients.map((ing) => ({
+        name: ing.name,
+        category: ing.category,
+        unit: ing.unit,
+        stockQty: ing.stockQty,
+        minStockQty: ing.minStockQty,
+        packSize: ing.packSize,
+        packPriceMyr: ing.packPrice,
+        costPerUnitMyr: ing.costPerUnit,
+        supplier: ing.supplier,
+      })),
+      productionScheduleNext7Days: schedulePlans.map((p) => ({
+        foodName: p.foodName,
+        plannedDate: p.plannedDate,
+        targetQty: p.targetQty,
+        recommendedQty: p.recommendedQty,
+        feasibilityStatus: p.feasibilityStatus,
+        ingredientsNeeded: p.ingredientsSnapshot.map((s) => ({
+          ingredientName: s.ingredientName,
+          requiredQty: s.requiredQty,
+          unit: s.unit,
+          shortfallQty: s.shortfallQty,
+        })),
+      })),
+      historicalUsageSummary: Array.from(usageMap.values()),
+      svmPrediction,
+    });
+
+    res.json({
+      restockPlan,
+      meta: {
+        inventoryCount: ingredients.length,
+        upcomingPlansCount: schedulePlans.length,
+        budgetLimitMyr: restockBudgetMyr,
+      },
+    });
+  } catch (err: any) {
+    res.status(502).json({
+      error:
+        err?.message || 'Unable to generate AI restock plan. Please verify GEMINI_API_KEY in Secrets.',
+    });
+  }
+});
+
+app.post('/api/inventory/live-check', requireAuth, async (req: AuthedRequest, res: Response) => {
+  try {
+    const userId = req.userId!;
+    const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as any;
+
+    // Always read fresh live rows from SQLite for real-time accuracy
+    const ingredients = getIngredientsByUser(userId);
+    const plans = getPlansByUser(userId);
+    const movements = getStockMovementsByUser(userId);
+
+    const activePlans = plans.filter((p) => p.status === 'planned');
+    const outOfStockCount = ingredients.filter((i) => i.stockQty <= 0).length;
+    const lowCount = ingredients.filter((i) => i.stockQty > 0 && i.stockQty <= i.minStockQty).length;
+    const healthyCount = ingredients.filter((i) => i.stockQty > i.minStockQty).length;
+    const totalStockValueMyr = round2(
+      ingredients.reduce((sum, i) => sum + i.stockQty * i.costPerUnit, 0)
+    );
+
+    const snapshot = {
+      totalItems: ingredients.length,
+      healthyCount,
+      lowCount,
+      outOfStockCount,
+      totalStockValueMyr,
+      activePlansCount: activePlans.length,
+    };
+
+    const check = await checkInventoryLiveWithAI({
+      businessName: userRow?.business_name || 'Smart FoodPlan Business',
+      businessType: userRow?.business_type || 'Small Food Producer',
+      currentInventory: ingredients.map((ing) => ({
+        name: ing.name,
+        category: ing.category,
+        unit: ing.unit,
+        stockQty: ing.stockQty,
+        minStockQty: ing.minStockQty,
+        packSize: ing.packSize,
+        packPriceMyr: ing.packPrice,
+        costPerUnitMyr: ing.costPerUnit,
+        supplier: ing.supplier,
+        updatedAt: ing.updatedAt,
+      })),
+      activePlans: activePlans.slice(0, 10).map((p) => ({
+        foodName: p.foodName,
+        plannedDate: p.plannedDate,
+        targetQty: p.targetQty,
+        feasibilityStatus: p.feasibilityStatus,
+        shortfalls: p.ingredientsSnapshot
+          .filter((s) => s.shortfallQty > 0 || s.stockState !== 'ok')
+          .map((s) => ({
+            ingredientName: s.ingredientName,
+            requiredQty: s.requiredQty,
+            availableQty: s.availableQty,
+            shortfallQty: s.shortfallQty,
+            unit: s.unit,
+          })),
+      })),
+      recentMovements: movements.slice(0, 20).map((m) => ({
+        ingredientName: m.ingredientName,
+        movementType: m.movementType,
+        changeQty: m.changeQty,
+        unit: m.unit,
+        totalCostMyr: m.totalCost,
+        createdAt: m.createdAt,
+      })),
+    });
+
+    const dataSignature = ingredients
+      .map((i) => `${i.id}:${i.stockQty}:${i.minStockQty}:${i.packPrice}:${i.costPerUnit}`)
+      .join('|');
+
+    res.json({ check, snapshot, dataSignature });
+  } catch (err: any) {
+    res.status(502).json({
+      error:
+        err?.message ||
+        'Unable to run real-time AI stock check. Please verify GEMINI_API_KEY in Secrets.',
+    });
+  }
 });
 
 // ---------------- RECIPES ----------------

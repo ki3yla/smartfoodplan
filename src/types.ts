@@ -316,3 +316,65 @@ export interface SvmOverviewResponse {
   efficiency: EfficiencyMetrics;
 }
 
+export type RestockPriority = 'urgent' | 'upcoming' | 'bulk_save';
+
+export type RestockSupplierType =
+  | 'pasar basah'
+  | 'pemborong'
+  | 'kedai runcit'
+  | 'pembekal bahan kek';
+
+export interface RestockSummary {
+  total_items_to_restock: number;
+  estimated_restock_cost_myr: number;
+  budget_status: 'within_budget' | 'over_budget';
+  ai_priority_advice: string;
+}
+
+export interface RestockItem {
+  ingredient_name: string;
+  current_stock: string;
+  projected_7day_need: string;
+  recommended_buy_qty: string;
+  priority: RestockPriority;
+  estimated_cost_myr: number;
+  suggested_supplier_type: RestockSupplierType;
+  reason: string;
+}
+
+export interface RestockPlanResult {
+  restock_summary: RestockSummary;
+  restock_items: RestockItem[];
+  whatsapp_shopping_list_text: string;
+}
+
+export interface LiveStockCheckUrgentAction {
+  ingredient_name: string;
+  severity: 'critical' | 'warning' | 'info';
+  issue: string;
+  recommended_action: string;
+}
+
+export interface LiveStockCheckSubstitute {
+  for_ingredient: string;
+  local_substitute: string;
+  saving_note: string;
+}
+
+export interface LiveStockCheckResult {
+  overall_health: 'healthy' | 'attention' | 'critical';
+  headline: string;
+  urgent_actions: LiveStockCheckUrgentAction[];
+  cost_saving_tips: string[];
+  substitutes: LiveStockCheckSubstitute[];
+}
+
+export interface LiveStockSnapshot {
+  totalItems: number;
+  healthyCount: number;
+  lowCount: number;
+  outOfStockCount: number;
+  totalStockValueMyr: number;
+  activePlansCount: number;
+}
+

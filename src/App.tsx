@@ -342,6 +342,7 @@ export default function App() {
             <InventoryView
               token={token}
               currency={user.currency}
+              defaultBudget={user.defaultBudget}
               ingredients={ingredients}
               movements={movements}
               initialRestockId={restockTargetId}

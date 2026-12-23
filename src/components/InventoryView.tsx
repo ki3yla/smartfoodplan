@@ -1,21 +1,31 @@
 import { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDownUp,
   Check,
   DollarSign,
   Edit3,
   Plus,
+  RefreshCw,
   Search,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import { apiRequest, formatMoney, formatQty, formatUnitCost } from '../lib/api';
-import type { Ingredient, StockMovement } from '../types';
+import type {
+  Ingredient,
+  LiveStockCheckResult,
+  LiveStockSnapshot,
+  StockMovement,
+} from '../types';
+import { SmartRestockPanel } from './SmartRestockPanel';
 import { StockLevelLabel } from './StatusBadge';
 
 interface InventoryViewProps {
   token: string;
   currency: string;
+  defaultBudget: number;
   ingredients: Ingredient[];
   movements: StockMovement[];
   initialRestockId?: number | null;
@@ -34,18 +44,26 @@ interface PriceDraftRow {
 export function InventoryView({
   token,
   currency,
+  defaultBudget,
   ingredients,
   movements,
   initialRestockId,
   onClearInitialRestock,
   onRefreshAll,
 }: InventoryViewProps) {
-  const [activeTab, setActiveTab] = useState<'stock' | 'history'>('stock');
+  const [activeTab, setActiveTab] = useState<'stock' | 'history' | 'restock'>('stock');
   const [filterStatus, setFilterStatus] = useState<'all' | 'low' | 'healthy'>('all');
   const [search, setSearch] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [saving, setSaving] = useState(false);
+  const [refreshingLive, setRefreshingLive] = useState(false);
+
+  // Real-time AI Stock Check state
+  const [aiCheckLoading, setAiCheckLoading] = useState(false);
+  const [aiCheckResult, setAiCheckResult] = useState<LiveStockCheckResult | null>(null);
+  const [aiCheckSnapshot, setAiCheckSnapshot] = useState<LiveStockSnapshot | null>(null);
+  const [aiCheckSignature, setAiCheckSignature] = useState('');
 
   // Inline Quick Price Editor state
   const [priceEditMode, setPriceEditMode] = useState(false);
@@ -344,6 +362,58 @@ export function InventoryView({
       m.reference.toLowerCase().includes(search.toLowerCase())
   );
 
+  const dataSignature = ingredients
+    .map((i) => `${i.id}:${i.stockQty}:${i.minStockQty}:${i.packPrice}:${i.costPerUnit}`)
+    .join('|');
+  const outOfStockCount = ingredients.filter((i) => i.stockQty <= 0).length;
+  const lowCount = ingredients.filter((i) => i.stockQty > 0 && i.stockQty <= i.minStockQty).length;
+  const healthyCount = ingredients.filter((i) => i.stockQty > i.minStockQty).length;
+  const totalStockValue = ingredients.reduce((sum, i) => sum + i.stockQty * i.costPerUnit, 0);
+  const isAiCheckStale = Boolean(
+    aiCheckResult && aiCheckSignature && aiCheckSignature !== dataSignature
+  );
+
+  const handleRefreshLiveData = async () => {
+    setError('');
+    setRefreshingLive(true);
+    try {
+      await onRefreshAll();
+      setNotice('Inventory refreshed from live database.');
+    } catch (err: any) {
+      setError(err.message || 'Unable to refresh live inventory data.');
+    } finally {
+      setRefreshingLive(false);
+    }
+  };
+
+  const handleRunAiStockCheck = async () => {
+    setError('');
+    setNotice('');
+    setAiCheckLoading(true);
+    try {
+      await onRefreshAll();
+      const res = await apiRequest<{
+        check: LiveStockCheckResult;
+        snapshot: LiveStockSnapshot;
+        dataSignature: string;
+      }>(
+        '/api/inventory/live-check',
+        {
+          method: 'POST',
+          body: JSON.stringify({}),
+        },
+        token
+      );
+      setAiCheckResult(res.check);
+      setAiCheckSnapshot(res.snapshot);
+      setAiCheckSignature(res.dataSignature || dataSignature);
+    } catch (err: any) {
+      setError(err.message || 'Unable to run real-time AI stock check.');
+    } finally {
+      setAiCheckLoading(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {error && (
@@ -398,6 +468,22 @@ export function InventoryView({
             >
               Stock History ({movements.length})
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPriceEditMode(false);
+                setError('');
+                setActiveTab('restock');
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                activeTab === 'restock'
+                  ? 'bg-white text-emerald-800 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5 text-emerald-700" />
+              <span>Smart Restock</span>
+            </button>
           </div>
 
           {activeTab === 'stock' && (
@@ -424,39 +510,228 @@ export function InventoryView({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
-          <div className="relative flex-1 sm:w-56">
-            <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search ingredient or supplier..."
-              className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 py-2 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
-            />
-          </div>
+        {activeTab !== 'restock' && (
+          <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+            <div className="relative flex-1 sm:w-56">
+              <Search className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search ingredient or supplier..."
+                className="w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 py-2 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+              />
+            </div>
 
-          {activeTab === 'stock' && ingredients.length > 0 && !priceEditMode && (
+            {activeTab === 'stock' && (
+              <button
+                type="button"
+                onClick={handleRunAiStockCheck}
+                disabled={aiCheckLoading}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Sparkles className="h-4 w-4" />
+                <span>{aiCheckLoading ? 'Checking...' : 'AI Stock Check'}</span>
+              </button>
+            )}
+
             <button
               type="button"
-              onClick={enterPriceEditMode}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={handleRefreshLiveData}
+              disabled={refreshingLive}
+              title="Refresh from database"
+              aria-label="Refresh from database"
+              className="inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white p-2 text-slate-700 hover:bg-slate-50 disabled:opacity-50 shrink-0 cursor-pointer"
             >
-              <DollarSign className="h-4 w-4 text-emerald-700" />
-              <span>Edit Exact Prices</span>
+              <RefreshCw className={`h-4 w-4 ${refreshingLive ? 'animate-spin' : ''}`} />
             </button>
+
+            {activeTab === 'stock' && ingredients.length > 0 && !priceEditMode && (
+              <button
+                type="button"
+                onClick={enterPriceEditMode}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <DollarSign className="h-4 w-4 text-emerald-700" />
+                <span>Edit Exact Prices</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={openCreateForm}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="h-4 w-4" />
+              <span>Add Ingredient</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Live Inventory Summary Strip */}
+      {activeTab === 'stock' && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="rounded-xl border border-slate-200 bg-white px-4 py-3">
+            <p className="text-[11px] font-medium text-slate-500">Tracked Ingredients</p>
+            <p className="mt-0.5 font-display text-xl font-bold text-slate-900 tabular-nums">
+              {ingredients.length}
+            </p>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-white px-4 py-3">
+            <p className="text-[11px] font-medium text-slate-500">Healthy Stock</p>
+            <p className="mt-0.5 font-display text-xl font-bold text-emerald-700 tabular-nums">
+              {healthyCount}
+            </p>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-white px-4 py-3">
+            <p className="text-[11px] font-medium text-slate-500">Low / Out of Stock</p>
+            <p className="mt-0.5 font-display text-xl font-bold text-rose-700 tabular-nums">
+              {lowCount + outOfStockCount}
+              {outOfStockCount > 0 && (
+                <span className="ml-1.5 text-xs font-medium text-rose-600">
+                  ({outOfStockCount} empty)
+                </span>
+              )}
+            </p>
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-white px-4 py-3">
+            <p className="text-[11px] font-medium text-slate-500">Total Stock Value</p>
+            <p className="mt-0.5 font-display text-xl font-bold text-slate-900 tabular-nums">
+              {formatMoney(totalStockValue, currency)}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Real-Time AI Stock Check Card */}
+      {activeTab === 'stock' && aiCheckResult && (
+        <div
+          className={`rounded-xl border p-4 space-y-3 ${
+            aiCheckResult.overall_health === 'critical'
+              ? 'border-rose-200 bg-rose-50/50'
+              : aiCheckResult.overall_health === 'attention'
+                ? 'border-amber-200 bg-amber-50/50'
+                : 'border-emerald-200 bg-emerald-50/50'
+          }`}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold uppercase tracking-wide ${
+                    aiCheckResult.overall_health === 'critical'
+                      ? 'border-rose-300 bg-rose-100 text-rose-800'
+                      : aiCheckResult.overall_health === 'attention'
+                        ? 'border-amber-300 bg-amber-100 text-amber-900'
+                        : 'border-emerald-300 bg-emerald-100 text-emerald-900'
+                  }`}
+                >
+                  <AlertTriangle className="h-3 w-3" />
+                  {aiCheckResult.overall_health === 'critical'
+                    ? 'Critical Stock'
+                    : aiCheckResult.overall_health === 'attention'
+                      ? 'Needs Attention'
+                      : 'Healthy'}
+                </span>
+                <span className="text-xs font-bold text-slate-900">AI Live Stock Check</span>
+                {aiCheckSnapshot && (
+                  <span className="text-[11px] text-slate-500">
+                    ({aiCheckSnapshot.totalItems} items · {aiCheckSnapshot.activePlansCount} active
+                    plan{aiCheckSnapshot.activePlansCount === 1 ? '' : 's'})
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-800 leading-relaxed">{aiCheckResult.headline}</p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {isAiCheckStale && (
+                <button
+                  type="button"
+                  onClick={handleRunAiStockCheck}
+                  disabled={aiCheckLoading}
+                  className="rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 cursor-pointer"
+                >
+                  Stock changed — Check again
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setAiCheckResult(null)}
+                aria-label="Close AI Stock Check"
+                className="rounded-md p-1 text-slate-500 hover:bg-white/80 hover:text-slate-900 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          {aiCheckResult.urgent_actions.length > 0 && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {aiCheckResult.urgent_actions.map((action, idx) => (
+                <div
+                  key={`${action.ingredient_name}-${idx}`}
+                  className="rounded-lg border border-white/80 bg-white p-3 space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-slate-900">
+                      {action.ingredient_name}
+                    </span>
+                    <span
+                      className={`text-[10px] font-semibold uppercase ${
+                        action.severity === 'critical'
+                          ? 'text-rose-700'
+                          : action.severity === 'warning'
+                            ? 'text-amber-700'
+                            : 'text-slate-500'
+                      }`}
+                    >
+                      {action.severity}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-600">{action.issue}</p>
+                  <p className="text-[11px] font-medium text-emerald-800">
+                    {action.recommended_action}
+                  </p>
+                </div>
+              ))}
+            </div>
           )}
 
-          <button
-            type="button"
-            onClick={openCreateForm}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Plus className="h-4 w-4" />
-            <span>Add Ingredient</span>
-          </button>
+          {(aiCheckResult.cost_saving_tips.length > 0 || aiCheckResult.substitutes.length > 0) && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+              {aiCheckResult.cost_saving_tips.length > 0 && (
+                <div className="rounded-lg bg-white/80 border border-slate-200/70 p-3">
+                  <p className="text-[11px] font-semibold text-slate-900 mb-1.5">
+                    Cost-Saving Tips
+                  </p>
+                  <ul className="space-y-1 text-[11px] text-slate-700 list-disc pl-4">
+                    {aiCheckResult.cost_saving_tips.map((tip, i) => (
+                      <li key={i}>{tip}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {aiCheckResult.substitutes.length > 0 && (
+                <div className="rounded-lg bg-white/80 border border-slate-200/70 p-3">
+                  <p className="text-[11px] font-semibold text-slate-900 mb-1.5">
+                    Local Substitutes
+                  </p>
+                  <ul className="space-y-1 text-[11px] text-slate-700">
+                    {aiCheckResult.substitutes.map((sub, i) => (
+                      <li key={i}>
+                        <span className="font-semibold text-slate-900">{sub.for_ingredient}</span>{' '}
+                        → {sub.local_substitute}{' '}
+                        <span className="text-slate-500">({sub.saving_note})</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
         </div>
-      </div>
+      )}
 
       {/* Inline Price Editor Banner */}
       {priceEditMode && activeTab === 'stock' && (
@@ -670,6 +945,15 @@ export function InventoryView({
             </div>
           )}
         </div>
+      ) : activeTab === 'restock' ? (
+        <SmartRestockPanel
+          token={token}
+          currency={currency}
+          defaultBudget={defaultBudget}
+          lowStockCount={lowCount + outOfStockCount}
+          dataSignature={dataSignature}
+          onError={(msg) => setError(msg)}
+        />
       ) : (
         <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
           {filteredMovements.length === 0 ? (
