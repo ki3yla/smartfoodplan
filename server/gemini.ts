@@ -1,19 +1,6 @@
-import { GoogleGenAI, Type } from '@google/genai';
-
-function getClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured in server environment secrets.');
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
+import { Type } from '@google/genai';
+import { getAIProvider, getVisionAIProvider } from './ai/index.ts';
+import { parseAndValidateJsonObject } from './ai/schema.ts';
 
 export interface DemandForecastInput {
   foodName: string;
@@ -41,7 +28,7 @@ export interface DemandForecastOutput {
 export async function forecastDemandWithAI(
   input: DemandForecastInput
 ): Promise<DemandForecastOutput> {
-  const ai = getClient();
+  const provider = getAIProvider();
 
   const historySummary =
     input.historicalLogs.length > 0
@@ -68,51 +55,49 @@ Analyze the day of week for ${input.plannedDate}, typical small food/bakery dema
 Return a practical predicted demand figure, a recommended production quantity (units), a concise confidence label (e.g. "High (Historical + Day-of-Week)" or "Moderate (Seasonal Baseline)"), 2-3 short demand driver bullets, and a clear 2-sentence rationale for the business owner.
 `.trim();
 
-  const response = await ai.models.generateContent({
+  const response = await provider.generateContent({
     model: 'gemini-4-hydrogen',
     contents: prompt,
-    config: {
-      systemInstruction:
-        'You provide concise, practical production demand forecasts for SME food producers in Malaysia. Output strictly valid JSON matching the schema.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          predictedDemand: {
-            type: Type.INTEGER,
-            description: 'Forecasted customer demand in units/containers.',
-          },
-          recommendedQty: {
-            type: Type.INTEGER,
-            description: 'Recommended production quantity in units balancing demand and waste.',
-          },
-          confidenceLabel: {
-            type: Type.STRING,
-            description: 'Short confidence description such as High or Moderate with basis.',
-          },
-          demandDrivers: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-            description: '2-3 concise factors driving the forecast.',
-          },
-          rationale: {
-            type: Type.STRING,
-            description: '2-sentence practical explanation for the food business owner.',
-          },
+    systemInstruction:
+      'You provide concise, practical production demand forecasts for SME food producers in Malaysia. Output strictly valid JSON matching the schema.',
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        predictedDemand: {
+          type: Type.INTEGER,
+          description: 'Forecasted customer demand in units/containers.',
         },
-        required: [
-          'predictedDemand',
-          'recommendedQty',
-          'confidenceLabel',
-          'demandDrivers',
-          'rationale',
-        ],
+        recommendedQty: {
+          type: Type.INTEGER,
+          description: 'Recommended production quantity in units balancing demand and waste.',
+        },
+        confidenceLabel: {
+          type: Type.STRING,
+          description: 'Short confidence description such as High or Moderate with basis.',
+        },
+        demandDrivers: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: '2-3 concise factors driving the forecast.',
+        },
+        rationale: {
+          type: Type.STRING,
+          description: '2-sentence practical explanation for the food business owner.',
+        },
       },
+      required: [
+        'predictedDemand',
+        'recommendedQty',
+        'confidenceLabel',
+        'demandDrivers',
+        'rationale',
+      ],
     },
   });
 
   const text = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(text) as DemandForecastOutput;
+  const parsed = parseAndValidateJsonObject(text) as unknown as DemandForecastOutput;
   return {
     predictedDemand: Math.max(1, Math.round(parsed.predictedDemand || input.targetQty)),
     recommendedQty: Math.max(1, Math.round(parsed.recommendedQty || input.targetQty)),
@@ -141,14 +126,14 @@ export async function scanReceiptWithAI(
   mimeType: string,
   existingIngredientNames: string[]
 ): Promise<ReceiptOCRResult> {
-  const ai = getClient();
+  const provider = getVisionAIProvider();
 
   const knownList =
     existingIngredientNames.length > 0
       ? existingIngredientNames.join(', ')
       : 'Butter, Condensed Milk, Marie Biscuits, Cocoa Powder, Cooking Chocolate, Sugar, Flour, Eggs';
 
-  const response = await ai.models.generateContent({
+  const response = await provider.generateContent({
     model: 'gemini-4-hydrogen',
     contents: {
       parts: [
@@ -174,46 +159,44 @@ Rules:
         },
       ],
     },
-    config: {
-      systemInstruction:
-        'You are an accurate OCR receipt parser for Malaysian grocery and bakery supply receipts in RM. Return strictly valid JSON matching the schema.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          vendorName: { type: Type.STRING },
-          receiptDate: { type: Type.STRING },
-          totalAmount: { type: Type.NUMBER },
+    systemInstruction:
+      'You are an accurate OCR receipt parser for Malaysian grocery and bakery supply receipts in RM. Return strictly valid JSON matching the schema.',
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        vendorName: { type: Type.STRING },
+        receiptDate: { type: Type.STRING },
+        totalAmount: { type: Type.NUMBER },
+        items: {
+          type: Type.ARRAY,
           items: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                rawName: { type: Type.STRING },
-                normalizedIngredientName: { type: Type.STRING },
-                quantity: { type: Type.NUMBER },
-                unit: { type: Type.STRING },
-                unitPrice: { type: Type.NUMBER },
-                lineTotal: { type: Type.NUMBER },
-              },
-              required: [
-                'rawName',
-                'normalizedIngredientName',
-                'quantity',
-                'unit',
-                'unitPrice',
-                'lineTotal',
-              ],
+            type: Type.OBJECT,
+            properties: {
+              rawName: { type: Type.STRING },
+              normalizedIngredientName: { type: Type.STRING },
+              quantity: { type: Type.NUMBER },
+              unit: { type: Type.STRING },
+              unitPrice: { type: Type.NUMBER },
+              lineTotal: { type: Type.NUMBER },
             },
+            required: [
+              'rawName',
+              'normalizedIngredientName',
+              'quantity',
+              'unit',
+              'unitPrice',
+              'lineTotal',
+            ],
           },
         },
-        required: ['vendorName', 'receiptDate', 'totalAmount', 'items'],
       },
+      required: ['vendorName', 'receiptDate', 'totalAmount', 'items'],
     },
   });
 
   const text = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(text) as ReceiptOCRResult;
+  const parsed = parseAndValidateJsonObject(text) as unknown as ReceiptOCRResult;
   return {
     vendorName: parsed.vendorName || 'Grocery Supplier',
     receiptDate: parsed.receiptDate || new Date().toISOString().slice(0, 10),
@@ -234,38 +217,39 @@ export async function analyzeCostOpportunitiesWithAI(summaryPayload: {
     feasibilityStatus: string;
   }>;
 }): Promise<{ insights: string[]; savingActions: string[] }> {
-  const ai = getClient();
+  const provider = getAIProvider();
 
-  const response = await ai.models.generateContent({
+  const response = await provider.generateContent({
     model: 'gemini-4-hydrogen',
     contents: `Analyze this food production cost breakdown for ${summaryPayload.businessName} (currency ${summaryPayload.currency}):
 Top cost-driving ingredients: ${JSON.stringify(summaryPayload.topIngredients)}
 Recent production plans: ${JSON.stringify(summaryPayload.plansSummary)}
 
 Provide 3 concise cost insights and 3 actionable cost-reduction or waste-prevention steps tailored to these exact numbers.`,
-    config: {
-      systemInstruction:
-        'You are a food manufacturing cost consultant. Give concrete, numerical, non-generic cost optimization insights based only on the supplied figures.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          insights: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-          },
-          savingActions: {
-            type: Type.ARRAY,
-            items: { type: Type.STRING },
-          },
+    systemInstruction:
+      'You are a food manufacturing cost consultant. Give concrete, numerical, non-generic cost optimization insights based only on the supplied figures.',
+    responseMimeType: 'application/json',
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        insights: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
         },
-        required: ['insights', 'savingActions'],
+        savingActions: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+        },
       },
+      required: ['insights', 'savingActions'],
     },
   });
 
   const text = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(text) as { insights: string[]; savingActions: string[] };
+  const parsed = parseAndValidateJsonObject(text) as unknown as {
+    insights: string[];
+    savingActions: string[];
+  };
   return {
     insights: Array.isArray(parsed.insights) ? parsed.insights : [],
     savingActions: Array.isArray(parsed.savingActions) ? parsed.savingActions : [],
@@ -346,7 +330,7 @@ You must ALWAYS respond in valid JSON format only, with no markdown formatting o
 export async function generateRestockPlanWithAI(
   input: RestockPlanInput
 ): Promise<RestockPlanOutput> {
-  const ai = getClient();
+  const provider = getAIProvider();
 
   const prompt = `Task: Analyze current stock levels, upcoming production schedule, and historical usage to generate an automated restock plan and prioritized shopping list for a small-scale food producer in Malaysia.
 
@@ -366,12 +350,12 @@ Instructions:
 4. If the Available Restock Budget (${input.restockBudgetMyr.toFixed(2)} MYR) is tight, automatically adjust recommended quantities to prioritize core revenue-generating menu items first, and mark budget_status accordingly ("within_budget" if estimated_restock_cost_myr <= ${input.restockBudgetMyr.toFixed(2)}, otherwise "over_budget").
 5. Generate a clean, ready-to-share shopping list summary in whatsapp_shopping_list_text suitable for WhatsApp or supplier order (in MYR, grouped by priority/supplier, using clear local units).`;
 
-  const interaction = await ai.interactions.create({
+  const interaction = await provider.createInteraction({
     model: 'gemini-4-hydrogen',
-    system_instruction: AI_OPERATIONS_SYSTEM_INSTRUCTION,
+    systemInstruction: AI_OPERATIONS_SYSTEM_INSTRUCTION,
     input: prompt,
     store: false,
-    response_format: {
+    responseFormat: {
       type: 'text',
       mime_type: 'application/json',
       schema: {
@@ -434,12 +418,12 @@ Instructions:
     },
   });
 
-  const rawText = interaction.output_text?.trim();
+  const rawText = interaction.text?.trim();
   if (!rawText) {
     throw new Error('AI returned an empty restock plan response.');
   }
 
-  const parsed = JSON.parse(rawText) as RestockPlanOutput;
+  const parsed = parseAndValidateJsonObject(rawText) as unknown as RestockPlanOutput;
   const items = Array.isArray(parsed.restock_items) ? parsed.restock_items : [];
   const totalCost = Number(parsed.restock_summary?.estimated_restock_cost_myr) || 0;
   const budgetStatus =
@@ -538,7 +522,7 @@ export interface LiveStockCheckOutput {
 export async function checkInventoryLiveWithAI(
   input: LiveStockCheckInput
 ): Promise<LiveStockCheckOutput> {
-  const ai = getClient();
+  const provider = getAIProvider();
 
   const prompt = `Task: Perform an immediate real-time inventory health check for this Malaysian small-scale food producer based ONLY on the live database records below.
 
@@ -555,12 +539,12 @@ Instructions:
 5. In substitutes, suggest up to 3 practical local Malaysian ingredient substitutes only if relevant to expensive or low-stock items (return an empty array if not needed).
 6. Do not invent ingredients that are not in the supplied database list.`;
 
-  const interaction = await ai.interactions.create({
+  const interaction = await provider.createInteraction({
     model: 'gemini-4-hydrogen',
-    system_instruction: AI_OPERATIONS_SYSTEM_INSTRUCTION,
+    systemInstruction: AI_OPERATIONS_SYSTEM_INSTRUCTION,
     input: prompt,
     store: false,
-    response_format: {
+    responseFormat: {
       type: 'text',
       mime_type: 'application/json',
       schema: {
@@ -615,12 +599,12 @@ Instructions:
     },
   });
 
-  const rawText = interaction.output_text?.trim();
+  const rawText = interaction.text?.trim();
   if (!rawText) {
     throw new Error('AI returned an empty live stock check response.');
   }
 
-  const parsed = JSON.parse(rawText) as LiveStockCheckOutput;
+  const parsed = parseAndValidateJsonObject(rawText) as unknown as LiveStockCheckOutput;
   return {
     overall_health:
       parsed.overall_health === 'critical' ||

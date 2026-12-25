@@ -230,7 +230,22 @@ function hashesMatch(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function dispatchResetWebhook(webhookUrl: string, to: string, fullName: string, code: string): void {
+function invalidateResetRecord(resetId: number): void {
+  try {
+    db.prepare('UPDATE password_resets SET used = 1 WHERE id = ? AND used = 0').run(resetId);
+    resetCodeAttempts.delete(resetId);
+  } catch {
+    console.error('[auth][forgot-password] failed to invalidate reset record');
+  }
+}
+
+function dispatchResetWebhook(
+  resetId: number,
+  webhookUrl: string,
+  to: string,
+  fullName: string,
+  code: string
+): void {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
 
@@ -246,10 +261,12 @@ function dispatchResetWebhook(webhookUrl: string, to: string, fullName: string, 
   })
     .then((res) => {
       if (!res.ok) {
+        invalidateResetRecord(resetId);
         console.error(`[auth][forgot-password] email webhook returned HTTP ${res.status}`);
       }
     })
     .catch((err: any) => {
+      invalidateResetRecord(resetId);
       const kind = err?.name === 'AbortError' ? 'timeout' : 'network_error';
       console.error(`[auth][forgot-password] email webhook dispatch failed (${kind})`);
     })
@@ -306,14 +323,17 @@ app.post('/api/auth/forgot-password', (req: Request, res: Response) => {
         for (const old of oldRows) {
           resetCodeAttempts.delete(old.id);
         }
-        db.prepare(
-          'INSERT INTO password_resets (user_id, email, code_hash, expires_at, used, created_at) VALUES (?, ?, ?, ?, 0, ?)'
-        ).run(userRow.id, cleanEmail, codeHash, expiresAt, now);
+        const insertRes = db
+          .prepare(
+            'INSERT INTO password_resets (user_id, email, code_hash, expires_at, used, created_at) VALUES (?, ?, ?, ?, 0, ?)'
+          )
+          .run(userRow.id, cleanEmail, codeHash, expiresAt, now);
+        return Number(insertRes.lastInsertRowid);
       });
-      issueCodeTx();
+      const resetId = issueCodeTx();
 
       // Dispatch asynchronously with timeout so response time never reveals account existence
-      dispatchResetWebhook(webhookUrl, cleanEmail, userRow.full_name, code);
+      dispatchResetWebhook(resetId, webhookUrl, cleanEmail, userRow.full_name, code);
     }
 
     res.json({
@@ -1000,7 +1020,7 @@ app.post('/api/inventory/restock-plan', requireAuth, async (req: AuthedRequest, 
   } catch (err: any) {
     res.status(502).json({
       error:
-        err?.message || 'Unable to generate AI restock plan. Please verify GEMINI_API_KEY in Secrets.',
+        err?.message || 'Unable to generate AI restock plan right now. Please try again later.',
     });
   }
 });
@@ -1080,8 +1100,7 @@ app.post('/api/inventory/live-check', requireAuth, async (req: AuthedRequest, re
   } catch (err: any) {
     res.status(502).json({
       error:
-        err?.message ||
-        'Unable to run real-time AI stock check. Please verify GEMINI_API_KEY in Secrets.',
+        err?.message || 'Unable to run real-time AI stock check right now. Please try again later.',
     });
   }
 });
@@ -1178,7 +1197,7 @@ app.post('/api/plans/forecast', requireAuth, async (req: AuthedRequest, res: Res
     res.json({ forecast });
   } catch (err: any) {
     res.status(502).json({
-      error: err?.message || 'AI demand forecast failed. Please verify GEMINI_API_KEY in Secrets.',
+      error: err?.message || 'AI demand forecast is temporarily unavailable. Please try again later.',
     });
   }
 });
@@ -1240,17 +1259,25 @@ app.post('/api/plans', requireAuth, async (req: AuthedRequest, res: Response) =>
 
     if (useAiForecast) {
       const logs = getLogsByUser(userId);
-      const forecast = await forecastDemandWithAI({
-        foodName: finalFoodName,
-        targetQty: cleanQty,
-        plannedDate: cleanDate,
-        businessName: userRow?.business_name || 'Food Business',
-        businessType: userRow?.business_type || 'Bakery',
-        historicalLogs: logs,
-      });
-      predictedDemand = forecast.predictedDemand;
-      recommendedQty = forecast.recommendedQty;
-      aiRationale = `${forecast.confidenceLabel}: ${forecast.rationale}`;
+      try {
+        const forecast = await forecastDemandWithAI({
+          foodName: finalFoodName,
+          targetQty: cleanQty,
+          plannedDate: cleanDate,
+          businessName: userRow?.business_name || 'Food Business',
+          businessType: userRow?.business_type || 'Bakery',
+          historicalLogs: logs,
+        });
+        predictedDemand = forecast.predictedDemand;
+        recommendedQty = forecast.recommendedQty;
+        aiRationale = `${forecast.confidenceLabel}: ${forecast.rationale}`;
+      } catch {
+        // Never invent forecast values or block saving a plan when AI providers are unavailable.
+        predictedDemand = cleanQty;
+        recommendedQty = cleanQty;
+        aiRationale =
+          'AI demand forecasting was unavailable; backend calculations using your target batch quantity, live stock, and budget rules were applied.';
+      }
     }
 
     const evaluated = evaluateProductionPlan({
@@ -1648,9 +1675,9 @@ app.post('/api/receipts/scan', requireAuth, async (req: AuthedRequest, res: Resp
         items: matchedItems,
       },
     });
-  } catch (err: any) {
+  } catch {
     res.status(502).json({
-      error: err?.message || 'OCR receipt scanning failed. Verify GEMINI_API_KEY in Secrets.',
+      error: 'Receipt scanning is temporarily unavailable. Please enter receipt details manually.',
     });
   }
 });
@@ -1837,7 +1864,7 @@ app.post('/api/analytics/cost-insights', requireAuth, async (req: AuthedRequest,
     res.json({ analysis: aiAnalysis });
   } catch (err: any) {
     res.status(502).json({
-      error: err?.message || 'Unable to generate AI cost insights.',
+      error: err?.message || 'Unable to generate AI cost insights right now. Please try again later.',
     });
   }
 });
